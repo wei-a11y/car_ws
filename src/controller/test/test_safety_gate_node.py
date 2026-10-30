@@ -25,7 +25,9 @@ def command(*overrides):
             '-r', '/cmd_vel_raw:=/gate_test/raw', '-r', '/cmd_vel:=/gate_test/out',
             '-r', '/scan:=/gate_test/scan',
             '-r', '/controller/safety/status:=/gate_test/status',
-            '-r', '/controller/safety/min_range:=/gate_test/min_range', *overrides]
+            '-r', '/controller/safety/min_range:=/gate_test/min_range',
+            '-p', 'scan_frame:=laser_link', '-p', 'stop_distance:=0.5',
+            '-p', 'v_max:=0.25', '-p', 'w_max:=0.6', *overrides]
 
 
 @contextmanager
@@ -149,6 +151,8 @@ def test_clear_stop_hysteresis_release_and_zero_raw(node):
     with running(command()):
         h = Harness(node)
         h.wait('CLEAR', moving=True)
+        spin_until(node, lambda: h.outputs[-1].linear.x == pytest.approx(0.15) and
+                   h.outputs[-1].angular.z == pytest.approx(0.2))
         assert h.outputs[-1].linear.x == pytest.approx(0.15)
         assert h.outputs[-1].angular.z == pytest.approx(0.2)
         h.range = 0.4
@@ -275,3 +279,21 @@ def test_remapped_raw_output_collision_rejected():
     process = subprocess.run(command('-p', 'raw_cmd_topic:=/gate_test/out'),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10.0)
     assert process.returncode != 0
+
+
+def test_stop_resets_slew_history_and_zero_raw_is_immediate(node):
+    with running(command()):
+        h = Harness(node)
+        spin_until(node, lambda: bool(h.outputs) and h.outputs[-1].linear.x >= 0.14)
+        h.range = 0.4
+        h.wait('OBSTACLE_STOP')
+        h.outputs.clear()
+        h.range = 8.0
+        spin_until(node, lambda: any(not zero(msg) for msg in h.outputs))
+        first = next(msg for msg in h.outputs if not zero(msg))
+        assert 0.0 < first.linear.x <= 0.010001
+        assert abs(first.angular.z) <= 0.020001
+        spin_until(node, lambda: h.outputs[-1].linear.x >= 0.14)
+        h.raw = Twist()
+        h.wait('RAW_ZERO')
+        assert zero(h.outputs[-1])

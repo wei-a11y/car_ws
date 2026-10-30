@@ -219,6 +219,18 @@ if(BUILD_TESTING)
     lqr_tracker_core
   )
 
+  ament_add_gtest(test_dwa_tracker test/test_dwa_tracker.cpp)
+  target_link_libraries(test_dwa_tracker dwa_tracker_core)
+
+  ament_add_pytest_test(test_dwa_tracker_node test/test_dwa_tracker_node.py
+    TIMEOUT 90
+    ENV
+      "DWA_EXECUTABLE=$<TARGET_FILE:dwa_tracker_node>"
+      "DWA_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/config/dwa_tracker.yaml"
+      "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
+      "ROS_LOCALHOST_ONLY=1"
+  )
+
   ament_add_gtest(
     test_safety_gate
     test/test_safety_gate.cpp

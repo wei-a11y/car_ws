@@ -30,38 +30,38 @@ double point_distance(const DwaPoint & a, const DwaPoint & b)
 }  // namespace
 
 double point_to_segment_distance(
-    const DwaPoint & p,
-    const DwaPoint & a,
-    const DwaPoint & b)
+  const DwaPoint & p,
+  const DwaPoint & a,
+  const DwaPoint & b)
 {
-    const double abx = b.x - a.x;
-    const double aby = b.y - a.y;
+  const double abx = b.x - a.x;
+  const double aby = b.y - a.y;
 
-    const double apx = p.x - a.x;
-    const double apy = p.y - a.y;
+  const double apx = p.x - a.x;
+  const double apy = p.y - a.y;
 
-    const double ab_squared =
-        abx * abx + aby * aby;
+  const double ab_squared =
+    abx * abx + aby * aby;
 
-    // 线段退化为一个点
-    if (ab_squared < 1e-12) {
-        return std::hypot(
-            p.x - a.x,
-            p.y - a.y);
-    }
-
-    // 计算 p 在线段 ab 上的投影比例
-    const double t = std::clamp(
-        (apx * abx + apy * aby) / ab_squared,
-        0.0,
-        1.0);
-
-    const double nearest_x = a.x + t * abx;
-    const double nearest_y = a.y + t * aby;
-
+  // 线段退化为一个点
+  if (ab_squared < 1e-12) {
     return std::hypot(
-        p.x - nearest_x,
-        p.y - nearest_y);
+      p.x - a.x,
+      p.y - a.y);
+  }
+
+  // 计算 p 在线段 ab 上的投影比例
+  const double t = std::clamp(
+    (apx * abx + apy * aby) / ab_squared,
+    0.0,
+    1.0);
+
+  const double nearest_x = a.x + t * abx;
+  const double nearest_y = a.y + t * aby;
+
+  return std::hypot(
+    p.x - nearest_x,
+    p.y - nearest_y);
 }
 
 double normalize_angle(double angle)
@@ -80,13 +80,25 @@ double normalize_angle(double angle)
 
 void validate_config(const DwaConfig & config)
 {
-  if (!std::isfinite(config.max_linear) ||
-    !std::isfinite(config.min_linear) ||
-    !std::isfinite(config.max_angular) ||
-    !std::isfinite(config.sim_time) ||
-    !std::isfinite(config.sim_dt))
+  for (double value : {
+      config.max_linear, config.min_linear, config.max_angular,
+      config.max_linear_accel, config.max_angular_accel, config.max_control_dt,
+      config.velocity_response_time,
+      config.sim_time, config.sim_dt, config.heading_weight, config.dist_weight,
+      config.vel_weight, config.path_weight, config.obs_weight, config.collision_penalty,
+      config.smooth_weight, config.min_lookahead, config.max_lookahead,
+      config.lookahead_ratio, config.rotate_enter_angle, config.rotate_exit_angle})
   {
-    throw std::invalid_argument("DWA numeric parameters must be finite");
+    if (!std::isfinite(value)) {
+      throw std::invalid_argument("DWA numeric parameters must be finite");
+    }
+  }
+  if (config.max_linear_accel <= 0.0 || config.max_angular_accel <= 0.0 ||
+    config.max_control_dt <= 0.0 || config.velocity_response_time < 0.0 ||
+    config.rotate_exit_angle <= 0.0 ||
+    config.rotate_enter_angle <= config.rotate_exit_angle || config.rotate_enter_angle > kPi)
+  {
+    throw std::invalid_argument("Invalid DWA acceleration, period or alignment limits");
   }
 
   if (config.max_linear <= 0.0 ||
@@ -106,7 +118,7 @@ void validate_config(const DwaConfig & config)
     config.vel_weight < 0.0 ||
     config.path_weight < 0.0 ||
     config.obs_weight < 0.0 ||
-    config.collision_penalty < 0.0)
+    config.collision_penalty < 0.0 || config.smooth_weight < 0.0)
   {
     throw std::invalid_argument("DWA weights must be nonnegative");
   }
@@ -171,6 +183,7 @@ void DwaTracker::clear_path()
 {
   path_.clear();
   last_closest_idx_ = 0;
+  rotating_ = false;
 }
 
 
@@ -200,6 +213,7 @@ void DwaTracker::set_path(const std::vector<DwaPoint> & path)
   }
 
   last_closest_idx_ = 0;
+  rotating_ = false;
 }
 
 
@@ -316,31 +330,44 @@ DwaPoint DwaTracker::get_lookahead_point(
   int closest_idx,
   double dist_to_goal)
 {
-  // 完全对应你的原代码：
-  //
-  // double lookahead_dist =
-  //     std::min(0.4,
-  //       std::max(0.15,
-  //         dist_to_goal * 0.5));
+  if (path_.size() == 1) {
+    return path_.front();
+  }
+  double remaining = std::clamp(
+    dist_to_goal * config_.lookahead_ratio, config_.min_lookahead, config_.max_lookahead);
 
-  const double lookahead_dist =
-    std::min(
-      config_.max_lookahead,
-      std::max(
-        config_.min_lookahead,
-        dist_to_goal * config_.lookahead_ratio));
-
-  for (std::size_t i = static_cast<std::size_t>(closest_idx);
-    i < path_.size(); ++i)
-  {
-    const double dx = path_[i].x - rx;
-    const double dy = path_[i].y - ry;
-
-    if (std::hypot(dx, dy) >= lookahead_dist) {
-      return path_[i];
+  // Project onto a neighboring segment, then advance along arc length. Testing
+  // Euclidean distance to the nearest vertex can select a point behind the robot.
+  const int first = std::max(0, closest_idx - 1);
+  const int last = std::min(static_cast<int>(path_.size()) - 2, closest_idx);
+  double best_distance = std::numeric_limits<double>::infinity();
+  int segment = first;
+  DwaPoint projected = path_[first];
+  for (int i = first; i <= last; ++i) {
+    const auto & a = path_[i];
+    const auto & b = path_[i + 1];
+    const double dx = b.x - a.x, dy = b.y - a.y;
+    const double length_squared = dx * dx + dy * dy;
+    const double t = length_squared > 0.0 ? std::clamp(
+      ((rx - a.x) * dx + (ry - a.y) * dy) / length_squared, 0.0, 1.0) : 0.0;
+    const DwaPoint candidate{a.x + t * dx, a.y + t * dy};
+    const double distance = std::hypot(rx - candidate.x, ry - candidate.y);
+    if (distance <= best_distance) {
+      best_distance = distance;
+      projected = candidate;
+      segment = i;
     }
   }
-
+  for (std::size_t i = segment + 1; i < path_.size(); ++i) {
+    const double length = point_distance(projected, path_[i]);
+    if (length >= remaining && length > 0.0) {
+      const double ratio = remaining / length;
+      return {projected.x + ratio * (path_[i].x - projected.x),
+        projected.y + ratio * (path_[i].y - projected.y)};
+    }
+    remaining -= length;
+    projected = path_[i];
+  }
   return path_.back();
 }
 
@@ -374,9 +401,9 @@ bool DwaTracker::world_to_grid(
     std::floor(local_y / grid_.resolution));
 
   return gx >= 0 &&
-    gy >= 0 &&
-    gx < static_cast<int>(grid_.width) &&
-    gy < static_cast<int>(grid_.height);
+         gy >= 0 &&
+         gx < static_cast<int>(grid_.width) &&
+         gy < static_cast<int>(grid_.height);
 }
 
 
@@ -398,8 +425,8 @@ bool DwaTracker::grid_cell_blocked(
 
   const auto value =
     grid_.data[
-      static_cast<std::size_t>(gy) * grid_.width +
-      static_cast<std::size_t>(gx)];
+    static_cast<std::size_t>(gy) * grid_.width +
+    static_cast<std::size_t>(gx)];
 
   // 你的原算法：
   //
@@ -407,7 +434,7 @@ bool DwaTracker::grid_cell_blocked(
   //
   // 都认为碰撞。
   return value < 0 ||
-    value > config_.occupied_threshold;
+         value > config_.occupied_threshold;
 }
 
 
@@ -440,13 +467,15 @@ bool DwaTracker::trajectory_collision(
         nx >= static_cast<int>(grid_.width) ||
         ny >= static_cast<int>(grid_.height))
       {
+        collision = true;
+        obs_cost += 1.0;
         continue;
       }
 
       const auto value =
         grid_.data[
-          static_cast<std::size_t>(ny) * grid_.width +
-          static_cast<std::size_t>(nx)];
+        static_cast<std::size_t>(ny) * grid_.width +
+        static_cast<std::size_t>(nx)];
 
       if (value < 0 ||
         value > config_.occupied_threshold)
@@ -462,243 +491,181 @@ bool DwaTracker::trajectory_collision(
 
 
 DwaCommand DwaTracker::compute(
-  const DwaPose & pose,
-  double dist_to_goal)
+  const DwaPose & pose, double dist_to_goal,
+  const DwaCommand & measured, const DwaCommand & previous, double dt, double feedback_age)
 {
-  DwaCommand best_cmd{
-    0.0,
-    0.0
-  };
-
-  if (path_.empty()) {
-    return best_cmd;
-  }
-
-  if (!has_grid_) {
-    return best_cmd;
-  }
-
-  const int closest_idx =
-    find_closest_path_index(
-      pose.x,
-      pose.y);
-
-  last_closest_idx_ = closest_idx;
-
-  const DwaPoint target =
-    get_lookahead_point(
-      pose.x,
-      pose.y,
-      closest_idx,
-      dist_to_goal);
-
-  const double target_x = target.x;
-  const double target_y = target.y;
-
-  // 计算当前机器人朝向与前视目标点方向之间的误差
-  const double target_heading = std::atan2(
-        target_y - pose.y,
-        target_x - pose.x
-  );
-
-  const double heading_error_to_target = normalize_angle(
-        target_heading - pose.yaw
-  );
-
-  // 朝向误差超过约 34 度时，优先原地旋转
-  constexpr double kRotateInPlaceThreshold = 0.60;
-
-  const bool rotate_in_place =
-      std::abs(heading_error_to_target) > kRotateInPlaceThreshold;
-
-    double best_score =
-      -std::numeric_limits<double>::max();
-      int valid_count = 0;
-      int collision_count = 0;
-
-  const int lo =
-    std::max(
-      0,
-      closest_idx -
-      config_.path_backward_points);
-
-  const int hi =
-    std::min(
-      static_cast<int>(path_.size()) - 1,
-      closest_idx +
-      config_.path_forward_points);
-
-  /*
-   * 保持你的原采样逻辑：
-   *
-   * v:
-   * [min_linear, max_linear]
-   *
-   * w:
-   * [-max_angular, max_angular]
-   */
-  
-  // 朝向误差较大时，只采样 v=0，避免一边前进一边大角度转向
-  const int v_intervals =
-      rotate_in_place ? 0 : config_.v_samples;
-
-  for (int vi = 0; vi <= v_intervals; ++vi)
+  DwaCommand best_cmd{0.0, 0.0};
+  status_ = "INVALID_INPUT";
+  for (double value : {pose.x, pose.y, pose.yaw, dist_to_goal,
+      measured.v, measured.w, previous.v, previous.w, dt, feedback_age})
   {
-      double v = 0.0;
+    if (!std::isfinite(value)) {
+      return best_cmd;
+    }
+  }
+  if (dt <= 0.0 || dt > config_.max_control_dt || dist_to_goal < 0.0 ||
+    feedback_age < 0.0)
+  {
+    return best_cmd;
+  }
+  if (path_.empty()) {
+    status_ = "WAIT_PATH";
+    return best_cmd;
+  }
+  if (!has_grid_) {
+    status_ = "WAIT_GRID";
+    return best_cmd;
+  }
 
-      if (rotate_in_place)
-      {
-          // 原地旋转模式：线速度固定为 0
-          v = 0.0;
+  const int closest_idx = find_closest_path_index(pose.x, pose.y);
+  last_closest_idx_ = closest_idx;
+  const auto target = get_lookahead_point(pose.x, pose.y, closest_idx, dist_to_goal);
+  // Fix the heading reference during this rollout: looking back from an endpoint
+  // beyond the carrot makes the original heading score flip by pi.
+  const double target_heading = std::atan2(target.y - pose.y, target.x - pose.x);
+  const double heading_error = std::abs(normalize_angle(target_heading - pose.yaw));
+  if (heading_error > config_.rotate_enter_angle) {
+    rotating_ = true;
+  } else if (heading_error < config_.rotate_exit_angle) {
+    rotating_ = false;
+  }
+
+  // Command slew uses the control period. Measured velocity describes an older
+  // sample, so its reachable target window also includes feedback and actuator
+  // response time. Treating both windows as simultaneous caused emergency zeros.
+  const double response_dt = dt + feedback_age + config_.velocity_response_time;
+  const auto window = [dt, response_dt](double actual, double last, double acceleration,
+      double minimum, double maximum) {
+      const double command_lo = std::max(minimum, last - acceleration * dt);
+      const double command_hi = std::min(maximum, last + acceleration * dt);
+      const double actual_lo = std::max(minimum, actual - acceleration * response_dt);
+      const double actual_hi = std::min(maximum, actual + acceleration * response_dt);
+      double lo = std::max(command_lo, actual_lo);
+      double hi = std::min(command_hi, actual_hi);
+      if (lo > hi) {
+        // Tracking mismatch: move toward the measured velocity with bounded slew.
+        // An empty intersection is not an obstacle or an input watchdog failure.
+        const double recovery = std::clamp(
+          std::clamp(actual, minimum, maximum), command_lo, command_hi);
+        lo = hi = recovery;
       }
-      else
-      {
-          // 正常跟踪模式：在最小和最大线速度之间采样
-          v = config_.min_linear +
-              (config_.max_linear - config_.min_linear) *
-              static_cast<double>(vi) /
-              static_cast<double>(config_.v_samples);
+      return std::pair<double, double>{lo, hi};
+    };
+  if (previous.v < 0.0 || previous.v > config_.max_linear ||
+    std::abs(previous.w) > config_.max_angular)
+  {
+    return best_cmd;
+  }
+  const auto linear_window = window(
+    measured.v, previous.v, config_.max_linear_accel, 0.0, config_.max_linear);
+  const auto angular_window = window(
+    measured.w, previous.w, config_.max_angular_accel, -config_.max_angular, config_.max_angular);
+  const double v_lo = linear_window.first;
+  double v_hi = linear_window.second;
+  const double w_lo = angular_window.first;
+  const double w_hi = angular_window.second;
+  if (rotating_) {
+    v_hi = v_lo;  // Reachable deceleration before rotating, never an abrupt v=0.
+  }
+
+  const auto samples = [](double lo, double hi, int intervals, double actual, double last) {
+      std::vector<double> result;
+      for (int i = 0; i <= intervals; ++i) {
+        result.push_back(lo + (hi - lo) * i / intervals);
       }
+      for (double value : {0.0, actual, last}) {
+        if (value >= lo && value <= hi) {
+          result.push_back(value);
+        }
+      }
+      std::sort(result.begin(), result.end());
+      result.erase(std::unique(result.begin(), result.end()), result.end());
+      // Stable commands win exact score ties, rather than always turning left.
+      std::stable_sort(
+        result.begin(), result.end(), [last](double a, double b) {
+          return std::abs(a - last) < std::abs(b - last);
+        });
+      return result;
+    };
+  const auto velocities = samples(v_lo, v_hi, config_.v_samples, measured.v, previous.v);
+  const auto rotations = samples(w_lo, w_hi, config_.w_samples, measured.w, previous.w);
+  const auto approach = [](double current, double target_value, double step) {
+      return current + std::clamp(target_value - current, -step, step);
+    };
+  const int lo = std::max(0, closest_idx - config_.path_backward_points);
+  const int hi = std::min(
+    static_cast<int>(path_.size()) - 1,
+    closest_idx + config_.path_forward_points);
+  double best_score = -std::numeric_limits<double>::infinity();
+  status_ = "NO_VALID_TRAJECTORY";
 
-      // 角速度仍然在 [-max_angular, max_angular] 内采样
-      for (int wi = 0; wi <= config_.w_samples; ++wi)
-      {
-          const double w =
-              -config_.max_angular +
-              2.0 * config_.max_angular *
-              static_cast<double>(wi) /
-              static_cast<double>(config_.w_samples);
-
-
-      double sim_x = pose.x;
-      double sim_y = pose.y;
-      double sim_yaw = pose.yaw;
-
-      double path_cost = 0.0;
-      double obs_cost = 0.0;
-
+  for (double v : velocities) {
+    for (double w : rotations) {
+      double x = pose.x, y = pose.y, yaw = pose.yaw;
+      double sim_v = measured.v, sim_w = measured.w;
+      double path_cost = 0.0, obs_cost = 0.0;
       bool collision = false;
-
-      /*
-       * 你的原代码：
-       *
-       * for (double t = 0;
-       *      t < sim_time_;
-       *      t += sim_dt_)
-       */
-      for (
-        double t = 0.0;
-        t < config_.sim_time;
-        t += config_.sim_dt)
-      {
-        std::tie(
-          sim_x,
-          sim_y,
-          sim_yaw) =
-          predict_pose(
-            sim_x,
-            sim_y,
-            sim_yaw,
-            v,
-            w,
-            config_.sim_dt);
-
-        /*
-         * 轨迹点到全局路径的最小距离。
-         *
-         * 完全保留你原来的评分方式。
-         */
-      const DwaPoint predicted_point{
-          sim_x,
-          sim_y
-      };
-
-      double min_path_dist =
-          std::numeric_limits<double>::max();
-
-      if (lo == hi) {
-          // 当前搜索窗口只有一个点
-          min_path_dist = point_distance(
-              predicted_point,
-              path_[static_cast<std::size_t>(lo)]);
-      } else {
-          // 计算预测位置到路径线段的最小距离
+      int steps = 0;
+      trajectory_collision(x, y, collision, obs_cost);
+      for (double t = 0.0; t < config_.sim_time && !collision; ) {
+        const double h = std::min(config_.sim_dt, config_.sim_time - t);
+        sim_v = approach(sim_v, v, config_.max_linear_accel * h);
+        sim_w = approach(sim_w, w, config_.max_angular_accel * h);
+        std::tie(x, y, yaw) = predict_pose(x, y, yaw, sim_v, sim_w, h);
+        double min_distance = std::numeric_limits<double>::infinity();
+        if (lo == hi) {
+          min_distance = point_distance({x, y}, path_[lo]);
+        } else {
           for (int i = lo; i < hi; ++i) {
-              const double d = point_to_segment_distance(
-                  predicted_point,
-                  path_[static_cast<std::size_t>(i)],
-                  path_[static_cast<std::size_t>(i + 1)]);
-
-              if (d < min_path_dist) {
-                  min_path_dist = d;
-              }
+            min_distance = std::min(
+              min_distance,
+              point_to_segment_distance({x, y}, path_[i], path_[i + 1]));
           }
+        }
+        path_cost += min_distance;
+        ++steps;
+        trajectory_collision(x, y, collision, obs_cost);
+        t += h;
       }
-
-      path_cost += min_path_dist;
-
-        /*
-         * 障碍物检查。
-         *
-         * 仍然是不立即淘汰，而是累计 obs_cost。
-         */
-        trajectory_collision(
-          sim_x,
-          sim_y,
-          collision,
-          obs_cost);
-      }
-
-      const double dx =
-        target_x - sim_x;
-
-      const double dy =
-        target_y - sim_y;
-
-      const double dist =
-        std::hypot(dx, dy);
-
-      const double target_angle =
-        std::atan2(dy, dx);
-
-      const double heading_err =
-        std::abs(
-          normalize_angle(
-            target_angle - sim_yaw));
-
-      /*
-       * 完全对应你的原公式：
-       *
-       * score =
-       *     - heading_weight_ * heading_err
-       *     - dist_weight_    * dist
-       *     - path_weight_    * path_cost
-       *     - obs_weight_     * obs_cost
-       *     + vel_weight_     * v;
-       */
-      double score =
-        -config_.heading_weight * heading_err
-        -config_.dist_weight * dist
-        -config_.path_weight * path_cost
-        -config_.obs_weight * obs_cost
-        +config_.vel_weight * v;
-
       if (collision) {
-        score -= config_.collision_penalty;
-        collision_count++;
+        continue;
       }
+      path_cost /= steps;
+      const double distance = std::hypot(target.x - x, target.y - y);
+      const double heading = std::abs(normalize_angle(target_heading - yaw));
 
-      valid_count++;
-
+      // Reject candidates whose subsequent acceleration-limited stop collides.
+      // This remains a discretized check against the existing inflated grid.
+      const double stop_time = std::max(
+        std::abs(sim_v) / config_.max_linear_accel,
+        std::abs(sim_w) / config_.max_angular_accel);
+      for (double t = 0.0; t < stop_time && !collision; ) {
+        const double h = std::min(config_.sim_dt, stop_time - t);
+        const double next_v = approach(sim_v, 0.0, config_.max_linear_accel * h);
+        const double next_w = approach(sim_w, 0.0, config_.max_angular_accel * h);
+        std::tie(x, y, yaw) = predict_pose(
+          x, y, yaw, (sim_v + next_v) / 2.0, (sim_w + next_w) / 2.0, h);
+        sim_v = next_v;
+        sim_w = next_w;
+        trajectory_collision(x, y, collision, obs_cost);
+        t += h;
+      }
+      if (collision) {
+        continue;
+      }
+      const double delta_v = (v - previous.v) / config_.max_linear;
+      const double delta_w = (w - previous.w) / config_.max_angular;
+      const double score = -config_.heading_weight * heading -
+        config_.dist_weight * distance - config_.path_weight * path_cost -
+        config_.obs_weight * obs_cost + config_.vel_weight * v -
+        config_.smooth_weight * (delta_v * delta_v + delta_w * delta_w);
       if (score > best_score) {
         best_score = score;
-
-        best_cmd.v = v;
-        best_cmd.w = w;
+        best_cmd = {v, w};
+        status_ = "READY";
       }
     }
   }
-
   return best_cmd;
 }
 

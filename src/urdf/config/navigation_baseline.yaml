@@ -27,6 +27,7 @@ lqr_controller:
   ros__parameters:
     use_sim_time: true
     planning_frame: map
+    base_frame: base_footprint
     # 0.05 m cells can offset the first cell centre by sqrt(2)*0.025 m.
     # Stop above this bound; do not keep widening it to mask localization faults.
     max_tracking_error: 0.2

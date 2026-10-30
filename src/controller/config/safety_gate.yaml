@@ -22,3 +22,7 @@ safety_gate:
     tf_timeout_sec: 0.0  # do not block the stop timer waiting for TF
     v_max: 0.60  # moderate, stable motion limit for current robot
     w_max: 0.80
+
+    # Final slew limits exceed DWA limits; safety/RAW_ZERO stops remain immediate.
+    max_linear_accel: 0.50
+    max_angular_accel: 1.0

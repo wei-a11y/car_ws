@@ -9,7 +9,7 @@ amcl:
     robot_model_type: nav2_amcl::DifferentialMotionModel
     tf_broadcast: true
     # 10 Hz scan; allow interpolation against the 50 Hz odometry TF.
-    transform_tolerance: 0.2
+    transform_tolerance: 0.5
     set_initial_pose: false  # RViz /initialpose; never assume map == Gazebo world
     always_reset_initial_pose: true
     min_particles: 500

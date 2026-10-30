@@ -15,6 +15,7 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
+#include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "tf2/utils.h"
@@ -58,27 +59,60 @@ public:
       declare_parameter<int>(
         "max_path_points", 100000));
 
+    odom_topic_ = declare_parameter<std::string>("odom_topic", "/odom");
+    odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
+    odom_timeout_ = declare_parameter<double>("odom_timeout_sec", 0.20);
+    pose_timeout_ = declare_parameter<double>("pose_timeout_sec", 0.25);
+    future_tolerance_ = declare_parameter<double>("future_tolerance_sec", 0.02);
+    clock_timeout_ = declare_parameter<double>("clock_timeout_sec", 0.30);
+    if (!std::isfinite(control_period) || control_period <= 0.0 ||
+      !std::isfinite(tf_timeout_sec_) || tf_timeout_sec_ < 0.0 ||
+      tf_timeout_sec_ >= control_period || !std::isfinite(goal_tolerance_) ||
+      goal_tolerance_ <= 0.0 || frame_.empty() || base_.empty() ||
+      odom_topic_.empty() || odom_frame_.empty() ||
+      !std::isfinite(future_tolerance_) || future_tolerance_ < 0.0)
+    {
+      throw std::invalid_argument("Invalid DWA node timing, frame or topic parameters");
+    }
+    for (double value : {odom_timeout_, pose_timeout_, clock_timeout_}) {
+      if (!std::isfinite(value) || value <= control_period || future_tolerance_ >= value) {
+        throw std::invalid_argument("Invalid DWA input/clock timeout");
+      }
+    }
+
     /*
      * DWA参数
      * 这里全部对应你原来的代码。
      */
     DwaConfig config;
 
+    config.max_linear_accel = declare_parameter<double>("max_linear_accel", 0.20);
+    config.max_angular_accel = declare_parameter<double>("max_angular_accel", 0.60);
+    config.max_control_dt = declare_parameter<double>("max_control_dt", 0.15);
+    config.velocity_response_time = declare_parameter<double>("velocity_response_time", 0.15);
+    config.smooth_weight = declare_parameter<double>("smooth_weight", 0.8);
+    config.rotate_enter_angle = declare_parameter<double>("rotate_enter_angle", 0.60);
+    config.rotate_exit_angle = declare_parameter<double>("rotate_exit_angle", 0.35);
+    max_control_dt_ = config.max_control_dt;
+    if (!std::isfinite(max_control_dt_) || control_period > max_control_dt_) {
+      throw std::invalid_argument("control_period exceeds max_control_dt");
+    }
+
     config.max_linear =
       declare_parameter<double>(
-      "max_linear", 0.12);
+      "max_linear", config.max_linear);
 
     config.min_linear =
       declare_parameter<double>(
-      "min_linear", 0.03);
+      "min_linear", 0.0);
 
     config.max_angular =
       declare_parameter<double>(
-      "max_angular", 0.6);
+      "max_angular", config.max_angular);
 
     config.sim_time =
       declare_parameter<double>(
-      "sim_time", 1.0);
+      "sim_time", config.sim_time);
 
     config.sim_dt =
       declare_parameter<double>(
@@ -86,7 +120,7 @@ public:
 
     config.heading_weight =
       declare_parameter<double>(
-      "heading_weight", 1.2);
+      "heading_weight", config.heading_weight);
 
     config.dist_weight =
       declare_parameter<double>(
@@ -94,11 +128,11 @@ public:
 
     config.vel_weight =
       declare_parameter<double>(
-      "vel_weight", 0.5);
+      "vel_weight", config.vel_weight);
 
     config.path_weight =
       declare_parameter<double>(
-      "path_weight", 0.8);
+      "path_weight", config.path_weight);
 
     config.obs_weight =
       declare_parameter<double>(
@@ -110,11 +144,11 @@ public:
 
     config.min_lookahead =
       declare_parameter<double>(
-      "min_lookahead", 0.15);
+      "min_lookahead", config.min_lookahead);
 
     config.max_lookahead =
       declare_parameter<double>(
-      "max_lookahead", 0.40);
+      "max_lookahead", config.max_lookahead);
 
     config.lookahead_ratio =
       declare_parameter<double>(
@@ -203,6 +237,30 @@ public:
         on_goal(*msg);
       });
 
+    odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+      odom_topic_, rclcpp::SensorDataQoS().keep_last(1),
+      [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) {
+        odom_valid_ = false;
+        if (msg->header.frame_id != odom_frame_ || msg->child_frame_id != base_ ||
+        msg->header.stamp.sec < 0 || msg->header.stamp.nanosec >= 1000000000U ||
+        !std::isfinite(msg->twist.twist.linear.x) ||
+        !std::isfinite(msg->twist.twist.angular.z))
+        {
+          odom_error_ = "ODOM_INVALID";
+          return;
+        }
+        odom_stamp_ = rclcpp::Time(msg->header.stamp, get_clock()->get_clock_type());
+        if (!fresh(odom_stamp_, odom_timeout_)) {
+          odom_error_ = "ODOM_STAMP_INVALID";
+          return;
+        }
+        measured_ = {msg->twist.twist.linear.x, msg->twist.twist.angular.z};
+        odom_received_ = Steady::now();
+        odom_valid_ = true;
+        odom_error_ = "ODOM_TIMEOUT";
+      });
+
+    last_tick_ = last_clock_progress_ = Steady::now();
     buffer_ =
       std::make_unique<tf2_ros::Buffer>(
       get_clock());
@@ -222,8 +280,7 @@ public:
 
     timer_ =
       create_wall_timer(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::duration<double>(control_period)),
+      std::chrono::duration<double>(control_period),
       [this]() {
         on_timer();
       });
@@ -235,68 +292,82 @@ public:
   }
 
 private:
+  using Steady = std::chrono::steady_clock;
 
-  void publish_stop()
+  bool fresh(const rclcpp::Time & stamp, double timeout)
+  {
+    const auto time = now();
+    const double elapsed = (time - stamp).seconds();
+    return time.nanoseconds() > 0 && stamp.nanoseconds() > 0 &&
+           elapsed >= -future_tolerance_ && elapsed <= timeout;
+  }
+
+  void publish_stop(const char * reason = "STOP")
   {
     geometry_msgs::msg::Twist cmd;
 
     cmd.linear.x = 0.0;
     cmd.angular.z = 0.0;
 
+    previous_ = {0.0, 0.0};
     cmd_pub_->publish(cmd);
+    if (last_stop_reason_ != reason) {
+      RCLCPP_WARN(get_logger(), "DWA stopped: %s", reason);
+      last_stop_reason_ = reason;
+    }
   }
   bool transform_pose_to_planning_frame(
-      geometry_msgs::msg::PoseStamped input,
-      const std::string & fallback_frame,
-      geometry_msgs::msg::PoseStamped & output,
-      const char * label)
+    geometry_msgs::msg::PoseStamped input,
+    const std::string & fallback_frame,
+    geometry_msgs::msg::PoseStamped & output,
+    const char * label)
   {
-      if (frame_.empty()) {
-          RCLCPP_ERROR(
-              get_logger(),
-              "planning_frame is empty; cannot transform %s",
-              label);
-          return false;
-      }
+    if (frame_.empty()) {
+      RCLCPP_ERROR(
+        get_logger(),
+        "planning_frame is empty; cannot transform %s",
+        label);
+      return false;
+    }
 
-      // 单个 PoseStamped 没有 frame_id 时，使用上层消息的 frame_id
-      if (input.header.frame_id.empty()) {
-          input.header.frame_id = fallback_frame;
-      }
+    // 单个 PoseStamped 没有 frame_id 时，使用上层消息的 frame_id
+    if (input.header.frame_id.empty()) {
+      input.header.frame_id = fallback_frame;
+    }
 
-      if (input.header.frame_id.empty()) {
-          RCLCPP_ERROR(
-              get_logger(),
-              "%s has an empty frame_id",
-              label);
-          return false;
-      }
+    if (input.header.frame_id.empty()) {
+      RCLCPP_ERROR(
+        get_logger(),
+        "%s has an empty frame_id",
+        label);
+      return false;
+    }
 
-      // 已经处于规划坐标系，不需要转换
-      if (input.header.frame_id == frame_) {
-          output = input;
-          return true;
-      }
+    // 已经处于规划坐标系，不需要转换
+    if (input.header.frame_id == frame_) {
+      output = input;
+      return true;
+    }
 
-      // 转换到 DWA 使用的规划坐标系
-      try {
-          output = buffer_->transform(
-              input,
-              frame_,
-              tf2::durationFromSec(tf_timeout_sec_));
+    // 转换到 DWA 使用的规划坐标系
+    try {
+      output = buffer_->transform(
+        input,
+        frame_,
+        tf2::durationFromSec(tf_timeout_sec_));
 
-          return true;
-      } catch (const tf2::TransformException & ex) {
-          RCLCPP_ERROR(
-              get_logger(),
-              "Failed to transform %s from '%s' to '%s': %s",
-              label,
-              input.header.frame_id.c_str(),
-              frame_.c_str(),
-              ex.what());
+      return true;
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_ERROR(
+        get_logger(),
+        "Failed to transform %s from '%s' to '%s': %s",
+        label,
+        input.header.frame_id.c_str(),
+        frame_.c_str(),
+        ex.what());
 
-          return false;
-      }
+      return false;
+    }
   }
 
   bool get_robot_pose(
@@ -316,15 +387,27 @@ private:
         tf2::TimePointZero,
         tf2::durationFromSec(tf_timeout_sec_));
 
-    x = transform.transform.translation.x;
-    y = transform.transform.translation.y;
+      if (!fresh(
+          rclcpp::Time(transform.header.stamp, get_clock()->get_clock_type()),
+          pose_timeout_))
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "DWA TF stamp stale/future");
+        return false;
+      }
 
-    const auto & q = transform.transform.rotation;
+      x = transform.transform.translation.x;
+      y = transform.transform.translation.y;
 
-    yaw = std::atan2(
-      2.0 * (q.w * q.z + q.x * q.y),
-      1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-    );
+      const auto & q = transform.transform.rotation;
+      const double norm = std::hypot(std::hypot(q.x, q.y), std::hypot(q.z, q.w));
+      if (!std::isfinite(norm) || std::abs(norm - 1.0) > 1e-3) {
+        return false;
+      }
+
+      yaw = std::atan2(
+        2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+      );
 
       return std::isfinite(x) &&
              std::isfinite(y) &&
@@ -345,100 +428,101 @@ private:
 
 
   void on_path(const nav_msgs::msg::Path & msg)
-{
+  {
     if (msg.poses.empty()) {
-        tracker_->clear_path();
+      tracker_->clear_path();
 
-        RCLCPP_WARN(
-            get_logger(),
-            "Received empty /plan");
+      RCLCPP_WARN(
+        get_logger(),
+        "Received empty /plan");
 
-        return;
+      return;
     }
 
     if (msg.poses.size() > max_path_points_) {
-        tracker_->clear_path();
+      tracker_->clear_path();
 
-        RCLCPP_ERROR(
-            get_logger(),
-            "Path has too many points: %zu",
-            msg.poses.size());
+      RCLCPP_ERROR(
+        get_logger(),
+        "Path has too many points: %zu",
+        msg.poses.size());
 
-        return;
+      return;
     }
 
     if (msg.header.frame_id.empty()) {
-        tracker_->clear_path();
+      tracker_->clear_path();
 
-        RCLCPP_ERROR(
-            get_logger(),
-            "Received /plan with empty header.frame_id");
+      RCLCPP_ERROR(
+        get_logger(),
+        "Received /plan with empty header.frame_id");
 
-        return;
+      return;
     }
 
     std::vector<DwaPoint> path;
     path.reserve(msg.poses.size());
 
     for (const auto & pose : msg.poses) {
-        geometry_msgs::msg::PoseStamped source_pose = pose;
+      geometry_msgs::msg::PoseStamped source_pose = pose;
 
-        // 如果单个路径点没有 frame_id，使用 Path 的 frame_id
-        if (source_pose.header.frame_id.empty()) {
-            source_pose.header.frame_id = msg.header.frame_id;
-        }
+      // 如果单个路径点没有 frame_id，使用 Path 的 frame_id
+      if (source_pose.header.frame_id.empty()) {
+        source_pose.header.frame_id = msg.header.frame_id;
+      }
 
-        geometry_msgs::msg::PoseStamped transformed_pose;
+      geometry_msgs::msg::PoseStamped transformed_pose;
 
-        if (!transform_pose_to_planning_frame(
-                source_pose,
-                msg.header.frame_id,
-                transformed_pose,
-                "/plan point")) {
-            tracker_->clear_path();
-            return;
-        }
+      if (!transform_pose_to_planning_frame(
+          source_pose,
+          msg.header.frame_id,
+          transformed_pose,
+          "/plan point"))
+      {
+        tracker_->clear_path();
+        return;
+      }
 
-        const double x =
-            transformed_pose.pose.position.x;
+      const double x =
+        transformed_pose.pose.position.x;
 
-        const double y =
-            transformed_pose.pose.position.y;
+      const double y =
+        transformed_pose.pose.position.y;
 
-        if (!std::isfinite(x) || !std::isfinite(y)) {
-            tracker_->clear_path();
-
-            RCLCPP_ERROR(
-                get_logger(),
-                "Received non-finite point in /plan");
-
-            return;
-        }
-
-        path.push_back({x, y});
-    }
-
-    try {
-        tracker_->set_path(path);
-    } catch (const std::exception & ex) {
+      if (!std::isfinite(x) || !std::isfinite(y)) {
         tracker_->clear_path();
 
         RCLCPP_ERROR(
-            get_logger(),
-            "Failed to set DWA path: %s",
-            ex.what());
+          get_logger(),
+          "Received non-finite point in /plan");
 
         return;
+      }
+
+      path.push_back({x, y});
+    }
+
+    try {
+      tracker_->set_path(path);
+    } catch (const std::exception & ex) {
+      tracker_->clear_path();
+
+      RCLCPP_ERROR(
+        get_logger(),
+        "Failed to set DWA path: %s",
+        ex.what());
+
+      return;
     }
 
     RCLCPP_INFO(
-        get_logger(),
-        "DWA received /plan: %zu points; source_frame='%s', "
-        "planning_frame='%s'",
-        path.size(),
-        msg.header.frame_id.c_str(),
-        frame_.c_str());
-}
+      get_logger(),
+      "DWA received /plan: %zu points; source_frame='%s', "
+      "planning_frame='%s'",
+      path.size(),
+      msg.header.frame_id.c_str(),
+      frame_.c_str());
+  }
 
 
   void on_grid(
@@ -446,47 +530,48 @@ private:
   {
     DwaGrid grid;
     if (msg.header.frame_id.empty()) {
-    tracker_->clear_grid();
+      tracker_->clear_grid();
 
-    RCLCPP_ERROR(
+      RCLCPP_ERROR(
         get_logger(),
         "Received inflated grid with empty frame_id");
 
-    return;
-}
+      return;
+    }
 
-geometry_msgs::msg::PoseStamped grid_origin;
+    geometry_msgs::msg::PoseStamped grid_origin;
 
-grid_origin.header = msg.header;
-grid_origin.pose = msg.info.origin;
+    grid_origin.header = msg.header;
+    grid_origin.pose = msg.info.origin;
 
-geometry_msgs::msg::PoseStamped origin_in_planning_frame;
+    geometry_msgs::msg::PoseStamped origin_in_planning_frame;
 
-if (!transform_pose_to_planning_frame(
+    if (!transform_pose_to_planning_frame(
         grid_origin,
         msg.header.frame_id,
         origin_in_planning_frame,
-        "/plan/inflated_grid origin")) {
-    tracker_->clear_grid();
-    return;
-}
+        "/plan/inflated_grid origin"))
+    {
+      tracker_->clear_grid();
+      return;
+    }
     grid.width = msg.info.width;
     grid.height = msg.info.height;
     grid.resolution = msg.info.resolution;
 
     grid.origin_x =
-        origin_in_planning_frame.pose.position.x;
+      origin_in_planning_frame.pose.position.x;
 
     grid.origin_y =
-        origin_in_planning_frame.pose.position.y;
+      origin_in_planning_frame.pose.position.y;
 
     const auto & q =
-        origin_in_planning_frame.pose.orientation;
+      origin_in_planning_frame.pose.orientation;
 
     grid.origin_yaw =
       std::atan2(
-        2.0 * (q.w * q.z + q.x * q.y),
-        1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+      2.0 * (q.w * q.z + q.x * q.y),
+      1.0 - 2.0 * (q.y * q.y + q.z * q.z)
       );
 
     grid.data = msg.data;
@@ -514,35 +599,36 @@ if (!transform_pose_to_planning_frame(
   }
 
 
-void on_goal(const geometry_msgs::msg::PoseStamped & msg)
-{
+  void on_goal(const geometry_msgs::msg::PoseStamped & msg)
+  {
     geometry_msgs::msg::PoseStamped goal_in_planning_frame;
 
     if (!transform_pose_to_planning_frame(
-            msg,
-            "",
-            goal_in_planning_frame,
-            "/goal_pose")) {
-        has_goal_ = false;
-        tracker_->clear_goal();
-        return;
+        msg,
+        "",
+        goal_in_planning_frame,
+        "/goal_pose"))
+    {
+      has_goal_ = false;
+      tracker_->clear_goal();
+      return;
     }
 
     goal_x_ =
-        goal_in_planning_frame.pose.position.x;
+      goal_in_planning_frame.pose.position.x;
 
     goal_y_ =
-        goal_in_planning_frame.pose.position.y;
+      goal_in_planning_frame.pose.position.y;
 
     if (!std::isfinite(goal_x_) || !std::isfinite(goal_y_)) {
-        has_goal_ = false;
-        tracker_->clear_goal();
+      has_goal_ = false;
+      tracker_->clear_goal();
 
-        RCLCPP_ERROR(
-            get_logger(),
-            "Received non-finite /goal_pose");
+      RCLCPP_ERROR(
+        get_logger(),
+        "Received non-finite /goal_pose");
 
-        return;
+      return;
     }
 
     has_goal_ = true;
@@ -550,22 +636,58 @@ void on_goal(const geometry_msgs::msg::PoseStamped & msg)
     tracker_->set_goal({goal_x_, goal_y_});
 
     RCLCPP_INFO(
-        get_logger(),
-        "DWA received goal in '%s': %.3f %.3f",
-        frame_.c_str(),
-        goal_x_,
-        goal_y_);
-}
+      get_logger(),
+      "DWA received goal in '%s': %.3f %.3f",
+      frame_.c_str(),
+      goal_x_,
+      goal_y_);
+  }
 
 
   void on_timer()
   {
+    const auto steady_time = Steady::now();
+    const double dt = std::chrono::duration<double>(steady_time - last_tick_).count();
+    last_tick_ = steady_time;
+    const auto ros_time = now();
+    if (have_ros_time_ && (ros_time < last_ros_time_ ||
+      (ros_time - last_ros_time_).seconds() > clock_timeout_))
+    {
+      odom_valid_ = false;
+      last_ros_time_ = ros_time;
+      last_clock_progress_ = steady_time;
+      publish_stop("CLOCK_RESET");
+      return;
+    }
+    if (!have_ros_time_ || ros_time > last_ros_time_) {
+      last_clock_progress_ = steady_time;
+    }
+    have_ros_time_ = true;
+    last_ros_time_ = ros_time;
+    if (ros_time.nanoseconds() <= 0 ||
+      std::chrono::duration<double>(steady_time - last_clock_progress_).count() > clock_timeout_)
+    {
+      odom_valid_ = false;
+      publish_stop("CLOCK_UNAVAILABLE");
+      return;
+    }
+    if (dt <= 0.0 || dt > max_control_dt_) {
+      publish_stop("CONTROL_PERIOD_INVALID");
+      return;
+    }
+    if (!odom_valid_ || !fresh(odom_stamp_, odom_timeout_) ||
+      std::chrono::duration<double>(steady_time - odom_received_).count() > odom_timeout_)
+    {
+      publish_stop(odom_error_);
+      return;
+    }
+
     /*
      * 没有路径：
      * 停车。
      */
     if (!tracker_->has_path()) {
-      publish_stop();
+      publish_stop("WAIT_PATH");
       return;
     }
 
@@ -574,7 +696,7 @@ void on_goal(const geometry_msgs::msg::PoseStamped & msg)
      * DWA无法进行障碍检查。
      */
     if (!tracker_->has_grid()) {
-      publish_stop();
+      publish_stop("WAIT_GRID");
 
       RCLCPP_WARN_THROTTLE(
         get_logger(),
@@ -590,7 +712,7 @@ void on_goal(const geometry_msgs::msg::PoseStamped & msg)
     double ryaw;
 
     if (!get_robot_pose(rx, ry, ryaw)) {
-      publish_stop();
+      publish_stop("TF_UNAVAILABLE_OR_STALE");
       return;
     }
 
@@ -605,7 +727,7 @@ void on_goal(const geometry_msgs::msg::PoseStamped & msg)
     double target_y;
 
     if (!has_goal_) {
-      publish_stop();
+      publish_stop("WAIT_GOAL");
 
       RCLCPP_WARN_THROTTLE(
         get_logger(),
@@ -628,7 +750,7 @@ void on_goal(const geometry_msgs::msg::PoseStamped & msg)
      * 到目标点以后停车。
      */
     if (dist_to_goal <= goal_tolerance_) {
-      publish_stop();
+      publish_stop("GOAL_REACHED");
 
       RCLCPP_INFO_THROTTLE(
         get_logger(),
@@ -649,8 +771,18 @@ void on_goal(const geometry_msgs::msg::PoseStamped & msg)
     const DwaCommand command =
       tracker_->compute(
       pose,
-      dist_to_goal);
+      dist_to_goal, measured_, previous_, dt,
+      std::max(0.0, (ros_time - odom_stamp_).seconds()));
 
+    if (std::string(tracker_->status()) != "READY") {
+      publish_stop(tracker_->status());
+      return;
+    }
+    if (!last_stop_reason_.empty()) {
+      RCLCPP_INFO(get_logger(), "DWA resumed after: %s", last_stop_reason_.c_str());
+      last_stop_reason_.clear();
+    }
+    previous_ = command;
     geometry_msgs::msg::Twist msg;
 
     msg.linear.x = command.v;
@@ -674,11 +806,20 @@ void on_goal(const geometry_msgs::msg::PoseStamped & msg)
       command.w);
   }
 
-
 private:
-
   std::string frame_;
   std::string base_;
+
+  std::string odom_topic_, odom_frame_;
+  double odom_timeout_, pose_timeout_, future_tolerance_, clock_timeout_;
+  double max_control_dt_;
+  bool odom_valid_ = false, have_ros_time_ = false;
+  const char * odom_error_ = "WAIT_ODOM";
+  std::string last_stop_reason_;
+  DwaCommand measured_{0.0, 0.0}, previous_{0.0, 0.0};
+  rclcpp::Time odom_stamp_{0, 0, RCL_ROS_TIME}, last_ros_time_{0, 0, RCL_ROS_TIME};
+  Steady::time_point odom_received_, last_tick_, last_clock_progress_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
 
   double tf_timeout_sec_;
   double goal_tolerance_;

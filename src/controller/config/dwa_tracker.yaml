@@ -1,7 +1,8 @@
 dwa_controller:
   ros__parameters:
 
-    use_sim_time: true
+    # Main navigation launch overrides this to false for the real robot.
+    use_sim_time: false
 
     # ==============================
     # TF
@@ -20,6 +21,12 @@ dwa_controller:
 
     # 你的原程序50 ms = 20 Hz
     control_period: 0.05
+    odom_topic: /odom
+    odom_frame: odom
+    odom_timeout_sec: 0.20
+    pose_timeout_sec: 0.25
+    future_tolerance_sec: 0.02
+    clock_timeout_sec: 0.30
 
     # ==============================
     # 到点判定
@@ -31,33 +38,41 @@ dwa_controller:
     # DWA
     # ==============================
 
-    max_linear: 0.10 # 提高到 0.50 m/s；仍低于安全门 0.60 上限
-    min_linear: 0.03
+    max_linear: 0.20 # Deployment speed limit; acceleration remains constrained.
+    min_linear: 0.03 # Allow reachable startup, braking and stationary candidates.
 
-    max_angular: 0.30
+    max_angular: 0.50
+    max_linear_accel: 0.20
+    max_angular_accel: 0.60
+    max_control_dt: 0.15
+    velocity_response_time: 0.15 # Feedback age is added separately; not an input timeout.
+    rotate_enter_angle: 0.60
+    rotate_exit_angle: 0.35
 
-    sim_time: 1.0
+    sim_time: 1.2
     sim_dt: 0.05
 
     # ==============================
     # 评分权重
     # ==============================
 
-    heading_weight: 1.2
+    heading_weight: 0.6
     dist_weight: 1.0
-    vel_weight: 0.2
-    path_weight: 1.2
-    obs_weight: 0.0
+    vel_weight: 0.1
+    path_weight: 4.0 # Mean trajectory distance, no longer a sum.
+    smooth_weight: 0.8
+    # Keep obstacle cost active; collision trajectories are also hard-rejected.
+    obs_weight: 0.5
 
-    collision_penalty: 0.0
+    collision_penalty: 50.0
 
     # ==============================
     # 前视点
     # ==============================
 
-    min_lookahead: 0.08
-    max_lookahead: 0.20
-    lookahead_ratio: 0.25
+    min_lookahead: 0.20
+    max_lookahead: 0.35
+    lookahead_ratio: 0.50 # Multiplies goal distance, not velocity.
 
     # ==============================
     # DWA采样

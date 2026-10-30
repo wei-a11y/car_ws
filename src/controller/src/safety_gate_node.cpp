@@ -50,6 +50,13 @@ public:
     tf_timeout_ = parameter<double>("tf_timeout_sec");
     v_max_ = parameter<double>("v_max");
     w_max_ = parameter<double>("w_max");
+    max_accel_v_ = parameter<double>("max_linear_accel");
+    max_accel_w_ = parameter<double>("max_angular_accel");
+    if (!std::isfinite(max_accel_v_) || max_accel_v_ <= 0.0 ||
+      !std::isfinite(max_accel_w_) || max_accel_w_ <= 0.0)
+    {
+      throw std::invalid_argument("Safety acceleration limits must be finite and positive");
+    }
     if (!std::isfinite(period_) || period_ <= 0.0 || !std::isfinite(v_max_) || v_max_ <= 0.0 ||
       !std::isfinite(w_max_) || w_max_ <= 0.0 || !std::isfinite(future_tolerance_) ||
       future_tolerance_ < 0.0 || future_tolerance_ >= std::min(raw_timeout_, scan_timeout_) ||
@@ -140,7 +147,9 @@ private:
 
   void stop(const std::string & code)
   {
-    publish(geometry_msgs::msg::Twist{}, code);
+    last_valid_cmd_ = geometry_msgs::msg::Twist{};
+    last_command_time_ = Steady::now();
+    publish(last_valid_cmd_, code);
   }
 
   void on_raw(const geometry_msgs::msg::Twist & message)
@@ -161,7 +170,6 @@ private:
     raw_time_ = now();
     raw_received_ = Steady::now();
     raw_error_ = "RAW_TIMEOUT";
-    // A valid zero command should not wait for the next publish tick.
     if (v.x == 0.0 && w.z == 0.0) {
       stop("RAW_ZERO");
     }
@@ -276,7 +284,22 @@ private:
     } else if (!raw_ || !fresh(*raw_time_, raw_timeout_) || age(raw_received_) > raw_timeout_) {
       stop(raw_error_);
     } else {
-      publish(*raw_, "CLEAR");
+      // Upstream zero and all safety stops bypass smoothing immediately.
+      if (raw_->linear.x == 0.0 && raw_->angular.z == 0.0) {
+        stop("RAW_ZERO");
+        return;
+      }
+      const auto tick = Steady::now();
+      const double dt = std::clamp(
+        std::chrono::duration<double>(tick - last_command_time_).count(), 0.0, period_);
+      geometry_msgs::msg::Twist smoothed = *raw_;
+      smoothed.linear.x = last_valid_cmd_.linear.x + std::clamp(
+        smoothed.linear.x - last_valid_cmd_.linear.x, -max_accel_v_ * dt, max_accel_v_ * dt);
+      smoothed.angular.z = last_valid_cmd_.angular.z + std::clamp(
+        smoothed.angular.z - last_valid_cmd_.angular.z, -max_accel_w_ * dt, max_accel_w_ * dt);
+      last_valid_cmd_ = smoothed;
+      last_command_time_ = tick;
+      publish(smoothed, "CLEAR");
     }
   }
 
@@ -288,6 +311,12 @@ private:
   Steady::time_point raw_received_, scan_received_, last_clock_progress_;
   std::optional<rclcpp::Time> raw_time_, scan_time_, last_ros_time_;
   std::optional<geometry_msgs::msg::Twist> raw_;
+
+  // Last forwarded command; every stop resets it to zero.
+  geometry_msgs::msg::Twist last_valid_cmd_{};
+  double max_accel_v_, max_accel_w_;
+  Steady::time_point last_command_time_;
+
   std::unique_ptr<SafetyGate> gate_;
   std::unique_ptr<tf2_ros::Buffer> buffer_;
   std::unique_ptr<tf2_ros::TransformListener> listener_;
