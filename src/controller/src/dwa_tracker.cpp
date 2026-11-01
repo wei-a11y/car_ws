@@ -87,7 +87,9 @@ void validate_config(const DwaConfig & config)
       config.sim_time, config.sim_dt, config.heading_weight, config.dist_weight,
       config.vel_weight, config.path_weight, config.obs_weight, config.collision_penalty,
       config.smooth_weight, config.min_lookahead, config.max_lookahead,
-      config.lookahead_ratio, config.rotate_enter_angle, config.rotate_exit_angle})
+      config.lookahead_ratio, config.rotate_enter_angle, config.rotate_exit_angle,
+      config.robot_radius, config.safety_margin, config.preferred_clearance,
+      config.progress_search_distance})
   {
     if (!std::isfinite(value)) {
       throw std::invalid_argument("DWA numeric parameters must be finite");
@@ -135,13 +137,15 @@ void validate_config(const DwaConfig & config)
   }
 
   if (config.path_backward_points < 0 ||
-    config.path_forward_points < 0)
+    config.path_forward_points <= 0 || config.progress_search_distance <= 0.0)
   {
     throw std::invalid_argument("Invalid path search window");
   }
 
-  if (config.obstacle_check_radius_cells < 0) {
-    throw std::invalid_argument("Invalid obstacle check radius");
+  if (config.robot_radius <= 0.0 || config.safety_margin < 0.0 ||
+    config.preferred_clearance < 0.0 || config.steering_samples < 4)
+  {
+    throw std::invalid_argument("Invalid robot envelope");
   }
 
   if (config.occupied_threshold < 0 ||
@@ -164,8 +168,13 @@ std::tuple<double, double, double> predict_pose(
   double w,
   double dt)
 {
-  x += v * std::cos(yaw) * dt;
-  y += v * std::sin(yaw) * dt;
+  if (std::abs(w) > 1e-9) {
+    x += v / w * (std::sin(yaw + w * dt) - std::sin(yaw));
+    y += v / w * (std::cos(yaw) - std::cos(yaw + w * dt));
+  } else {
+    x += v * std::cos(yaw) * dt;
+    y += v * std::sin(yaw) * dt;
+  }
   yaw += w * dt;
 
   return {x, y, yaw};
@@ -182,8 +191,11 @@ DwaTracker::DwaTracker(DwaConfig config)
 void DwaTracker::clear_path()
 {
   path_.clear();
+  path_lengths_.clear();
+  progress_ = 0.0;
   last_closest_idx_ = 0;
   rotating_ = false;
+  avoidance_side_ = 0;
 }
 
 
@@ -193,7 +205,14 @@ void DwaTracker::set_path(const std::vector<DwaPoint> & path)
     throw std::invalid_argument("Path exceeds max_path_points");
   }
 
-  path_.clear();
+  if (path.size() == path_.size() && std::equal(
+      path.begin(), path.end(), path_.begin(),
+      [](DwaPoint a, DwaPoint b) {return a.x == b.x && a.y == b.y;}))
+  {
+    return;  // Repeated publication must not reset progress or the avoidance side.
+  }
+
+  clear_path();
   path_.reserve(path.size());
 
   for (const auto & point : path) {
@@ -212,8 +231,14 @@ void DwaTracker::set_path(const std::vector<DwaPoint> & path)
     path_.push_back(point);
   }
 
+  path_lengths_.assign(path_.size(), 0.0);
+  for (std::size_t i = 1; i < path_.size(); ++i) {
+    path_lengths_[i] = path_lengths_[i - 1] + point_distance(path_[i - 1], path_[i]);
+  }
+
   last_closest_idx_ = 0;
   rotating_ = false;
+  avoidance_side_ = 0;
 }
 
 
@@ -254,6 +279,79 @@ bool DwaTracker::has_grid() const
   return has_grid_;
 }
 
+void DwaTracker::set_obstacles(const std::vector<DwaPoint> & points)
+{
+  if (!std::all_of(points.begin(), points.end(), finite_point)) {
+    throw std::invalid_argument("Non-finite obstacle point");
+  }
+  obstacles_ = points;
+  obstacle_tree_.clear();
+  if (!points.empty()) {
+    obstacle_tree_.reserve(points.size());
+    build_obstacle_tree(0, points.size());
+  }
+}
+
+int DwaTracker::build_obstacle_tree(std::size_t begin, std::size_t end)
+{
+  DwaPoint lo = obstacles_[begin], hi = lo;
+  for (std::size_t i = begin + 1; i < end; ++i) {
+    lo.x = std::min(lo.x, obstacles_[i].x);
+    lo.y = std::min(lo.y, obstacles_[i].y);
+    hi.x = std::max(hi.x, obstacles_[i].x);
+    hi.y = std::max(hi.y, obstacles_[i].y);
+  }
+  const int index = static_cast<int>(obstacle_tree_.size());
+  obstacle_tree_.push_back({lo, hi, begin, end});
+  if (end - begin > 8) {
+    const auto middle = begin + (end - begin) / 2;
+    const bool split_x = hi.x - lo.x > hi.y - lo.y;
+    std::nth_element(
+      obstacles_.begin() + begin, obstacles_.begin() + middle,
+      obstacles_.begin() + end, [split_x](DwaPoint a, DwaPoint b) {
+        return split_x ? a.x < b.x : a.y < b.y;
+      });
+    const int left = build_obstacle_tree(begin, middle);
+    const int right = build_obstacle_tree(middle, end);
+    obstacle_tree_[index].left = left;
+    obstacle_tree_[index].right = right;
+  }
+  return index;
+}
+
+void DwaTracker::obstacle_distance(
+  int index, DwaPoint from, DwaPoint to, double & distance) const
+{
+  const auto & node = obstacle_tree_[index];
+  const DwaPoint middle{(from.x + to.x) / 2, (from.y + to.y) / 2};
+  const double bound = std::hypot(
+    middle.x - std::clamp(middle.x, node.lo.x, node.hi.x),
+    middle.y - std::clamp(middle.y, node.lo.y, node.hi.y)) - point_distance(from, to) / 2;
+  if (bound > distance) {
+    return;
+  }
+  if (node.left < 0) {
+    for (std::size_t i = node.begin; i < node.end; ++i) {
+      distance = std::min(distance, point_to_segment_distance(obstacles_[i], from, to));
+    }
+    return;
+  }
+  const auto & left = obstacle_tree_[node.left];
+  const auto & right = obstacle_tree_[node.right];
+  const auto box_distance = [middle](const ObstacleNode & box) {
+      return std::hypot(
+        middle.x - std::clamp(middle.x, box.lo.x, box.hi.x),
+        middle.y - std::clamp(middle.y, box.lo.y, box.hi.y));
+    };
+  if (box_distance(left) < box_distance(right)) {
+    obstacle_distance(node.left, from, to, distance);
+    obstacle_distance(node.right, from, to, distance);
+  } else {
+    obstacle_distance(node.right, from, to, distance);
+    obstacle_distance(node.left, from, to, distance);
+  }
+}
+
 
 void DwaTracker::set_goal(DwaPoint goal)
 {
@@ -290,85 +388,55 @@ int DwaTracker::last_closest_index() const
 }
 
 
-int DwaTracker::find_closest_path_index(
-  double rx,
-  double ry)
+int DwaTracker::find_closest_path_index(double rx, double ry)
 {
-  if (path_.empty()) {
+  if (path_.size() < 2) {
     return 0;
   }
-
-  const int start =
-    std::max(0, last_closest_idx_ - 5);
-
-  int closest_idx = start;
-
-  double min_dist =
-    std::numeric_limits<double>::max();
-
-  for (std::size_t i = static_cast<std::size_t>(start);
-    i < path_.size(); ++i)
-  {
-    const double dx = path_[i].x - rx;
-    const double dy = path_[i].y - ry;
-
-    const double d = std::hypot(dx, dy);
-
-    if (d < min_dist) {
-      min_dist = d;
-      closest_idx = static_cast<int>(i);
+  double best_distance = std::numeric_limits<double>::infinity();
+  double best_progress = progress_;
+  const double limit = std::min(path_lengths_.back(), progress_ + config_.progress_search_distance);
+  const int end = std::min(
+    static_cast<int>(path_.size()) - 2,
+    last_closest_idx_ + config_.path_forward_points);
+  for (int i = last_closest_idx_; i <= end && path_lengths_[i] <= limit; ++i) {
+    const auto a = path_[i], b = path_[i + 1];
+    const double length = path_lengths_[i + 1] - path_lengths_[i];
+    const double min_t = std::clamp((progress_ - path_lengths_[i]) / length, 0.0, 1.0);
+    const double max_t = std::clamp((limit - path_lengths_[i]) / length, min_t, 1.0);
+    const double t = std::clamp(
+      ((rx - a.x) * (b.x - a.x) +
+      (ry - a.y) * (b.y - a.y)) / (length * length), min_t, max_t);
+    const double distance = std::hypot(
+      rx - a.x - t * (b.x - a.x),
+      ry - a.y - t * (b.y - a.y));
+    if (distance < best_distance - 1e-9) {
+      best_distance = distance;
+      best_progress = path_lengths_[i] + t * length;
     }
   }
-
-  return closest_idx;
+  progress_ = std::max(progress_, best_progress);
+  return std::min(
+    static_cast<int>(path_.size()) - 1,
+    static_cast<int>(std::upper_bound(path_lengths_.begin(), path_lengths_.end(), progress_) -
+    path_lengths_.begin()) - 1);
 }
 
-
 DwaPoint DwaTracker::get_lookahead_point(
-  double rx,
-  double ry,
-  int closest_idx,
-  double dist_to_goal)
+  double, double, int, double dist_to_goal)
 {
-  if (path_.size() == 1) {
-    return path_.front();
+  const double target_progress = std::min(
+    path_lengths_.back(), progress_ + std::clamp(
+      dist_to_goal * config_.lookahead_ratio, config_.min_lookahead, config_.max_lookahead));
+  auto it = std::upper_bound(path_lengths_.begin(), path_lengths_.end(), target_progress);
+  if (it == path_lengths_.end()) {
+    return path_.back();
   }
-  double remaining = std::clamp(
-    dist_to_goal * config_.lookahead_ratio, config_.min_lookahead, config_.max_lookahead);
-
-  // Project onto a neighboring segment, then advance along arc length. Testing
-  // Euclidean distance to the nearest vertex can select a point behind the robot.
-  const int first = std::max(0, closest_idx - 1);
-  const int last = std::min(static_cast<int>(path_.size()) - 2, closest_idx);
-  double best_distance = std::numeric_limits<double>::infinity();
-  int segment = first;
-  DwaPoint projected = path_[first];
-  for (int i = first; i <= last; ++i) {
-    const auto & a = path_[i];
-    const auto & b = path_[i + 1];
-    const double dx = b.x - a.x, dy = b.y - a.y;
-    const double length_squared = dx * dx + dy * dy;
-    const double t = length_squared > 0.0 ? std::clamp(
-      ((rx - a.x) * dx + (ry - a.y) * dy) / length_squared, 0.0, 1.0) : 0.0;
-    const DwaPoint candidate{a.x + t * dx, a.y + t * dy};
-    const double distance = std::hypot(rx - candidate.x, ry - candidate.y);
-    if (distance <= best_distance) {
-      best_distance = distance;
-      projected = candidate;
-      segment = i;
-    }
-  }
-  for (std::size_t i = segment + 1; i < path_.size(); ++i) {
-    const double length = point_distance(projected, path_[i]);
-    if (length >= remaining && length > 0.0) {
-      const double ratio = remaining / length;
-      return {projected.x + ratio * (path_[i].x - projected.x),
-        projected.y + ratio * (path_[i].y - projected.y)};
-    }
-    remaining -= length;
-    projected = path_[i];
-  }
-  return path_.back();
+  const std::size_t next = std::distance(path_lengths_.begin(), it);
+  const double t = (target_progress - path_lengths_[next - 1]) /
+    (path_lengths_[next] - path_lengths_[next - 1]);
+  return {path_[next - 1].x + t * (path_[next].x - path_[next - 1].x),
+    path_[next - 1].y + t * (path_[next].y - path_[next - 1].y)};
 }
 
 
@@ -439,54 +507,105 @@ bool DwaTracker::grid_cell_blocked(
 
 
 bool DwaTracker::trajectory_collision(
-  double x,
-  double y,
-  bool & collision,
-  double & obs_cost) const
+  DwaPoint from, DwaPoint to, double curve_padding, double & clearance) const
 {
-  int gx;
-  int gy;
-
-  if (!world_to_grid(x, y, gx, gy)) {
-    collision = true;
-    obs_cost += 1.0;
-    return true;
+  // Test the swept circular envelope against scan points, including between ticks.
+  const double radius = config_.robot_radius + config_.safety_margin + curve_padding;
+  if (!obstacle_tree_.empty()) {
+    double distance = std::numeric_limits<double>::infinity();
+    obstacle_distance(0, from, to, distance);
+    const double gap = distance - radius;
+    clearance = std::min(clearance, gap);
+    if (gap <= 0.0) {
+      return true;
+    }
   }
-
-  for (int ddy = -config_.obstacle_check_radius_cells;
-    ddy <= config_.obstacle_check_radius_cells; ++ddy)
-  {
-    for (int ddx = -config_.obstacle_check_radius_cells;
-      ddx <= config_.obstacle_check_radius_cells; ++ddx)
-    {
-      const int nx = gx + ddx;
-      const int ny = gy + ddy;
-
-      if (nx < 0 ||
-        ny < 0 ||
-        nx >= static_cast<int>(grid_.width) ||
-        ny >= static_cast<int>(grid_.height))
-      {
-        collision = true;
-        obs_cost += 1.0;
+  // The static grid ALREADY includes the robot envelope. No second hard inflation.
+  // Transform the chord into grid coordinates and test every intersected cell.
+  const double c = std::cos(grid_.origin_yaw), s = std::sin(grid_.origin_yaw);
+  const auto local = [&](DwaPoint p) {
+      const double x = p.x - grid_.origin_x, y = p.y - grid_.origin_y;
+      return DwaPoint{(c * x + s * y) / grid_.resolution,
+      (-s * x + c * y) / grid_.resolution};
+    };
+  from = local(from);
+  to = local(to);
+  const double pad = curve_padding / grid_.resolution;
+  const int x0 = static_cast<int>(std::floor(std::min(from.x, to.x) - pad));
+  const int x1 = static_cast<int>(std::floor(std::max(from.x, to.x) + pad));
+  const int y0 = static_cast<int>(std::floor(std::min(from.y, to.y) - pad));
+  const int y1 = static_cast<int>(std::floor(std::max(from.y, to.y) + pad));
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      if (!grid_cell_blocked(x, y)) {
         continue;
       }
-
-      const auto value =
-        grid_.data[
-        static_cast<std::size_t>(ny) * grid_.width +
-        static_cast<std::size_t>(nx)];
-
-      if (value < 0 ||
-        value > config_.occupied_threshold)
+      double enter = 0.0, leave = 1.0;
+      const auto slab = [&](double start, double delta, double lo, double hi) {
+          if (std::abs(delta) < 1e-12) {
+            return start >= lo && start <= hi;
+          }
+          double a = (lo - start) / delta, b = (hi - start) / delta;
+          if (a > b) {std::swap(a, b);}
+          enter = std::max(enter, a);
+          leave = std::min(leave, b);
+          return enter <= leave;
+        };
+      if (slab(from.x, to.x - from.x, x - pad, x + 1 + pad) &&
+        slab(from.y, to.y - from.y, y - pad, y + 1 + pad))
       {
-        collision = true;
-        obs_cost += 1.0;
+        return true;
       }
     }
   }
+  return false;
+}
 
-  return collision;
+
+DwaPoint DwaTracker::local_target(DwaPoint robot, DwaPoint path_target, bool & detouring)
+{
+  double clearance = std::numeric_limits<double>::infinity();
+  detouring = trajectory_collision(robot, path_target, 0.0, clearance) ||
+    clearance < config_.preferred_clearance;
+  if (!detouring) {
+    return path_target;
+  }
+  // A blocked carrot can make a short-horizon DWA stop forever. Select a visible
+  // local reference beside it; the global path and final goal remain unchanged.
+  // This is a bounded steering search, with one side preference to resolve ties.
+  const double heading = std::atan2(path_target.y - robot.y, path_target.x - robot.x);
+  const double length = std::max(config_.min_lookahead, point_distance(robot, path_target));
+  double initial_gap = std::numeric_limits<double>::infinity();
+  trajectory_collision(robot, robot, 0.0, initial_gap);
+  const double preferred_gap = std::max(
+    0.0,
+    std::min(config_.preferred_clearance, initial_gap - 1e-6));
+  double best_cost = std::numeric_limits<double>::infinity();
+  DwaPoint best = path_target;
+  int selected_side = 0;
+  for (int i = -config_.steering_samples; i <= config_.steering_samples; ++i) {
+    const double angle = (kPi / 2.0) * i / config_.steering_samples;
+    DwaPoint candidate{robot.x + length * std::cos(heading + angle),
+      robot.y + length * std::sin(heading + angle)};
+    double gap = std::numeric_limits<double>::infinity();
+    if (trajectory_collision(robot, candidate, 0.0, gap) ||
+      gap < preferred_gap)
+    {
+      continue;
+    }
+    const int side = i < 0 ? -1 : 1;
+    const double switch_cost = avoidance_side_ != 0 && side != avoidance_side_ ? length : 0.0;
+    const double cost = point_distance(candidate, path_target) + switch_cost;
+    if (cost < best_cost) {
+      best_cost = cost;
+      best = candidate;
+      selected_side = side;
+    }
+  }
+  if (selected_side != 0) {
+    avoidance_side_ = selected_side;
+  }
+  return best;
 }
 
 
@@ -519,14 +638,17 @@ DwaCommand DwaTracker::compute(
 
   const int closest_idx = find_closest_path_index(pose.x, pose.y);
   last_closest_idx_ = closest_idx;
-  const auto target = get_lookahead_point(pose.x, pose.y, closest_idx, dist_to_goal);
+  bool detouring = false;
+  const auto target = local_target(
+    {pose.x, pose.y},
+    get_lookahead_point(pose.x, pose.y, closest_idx, dist_to_goal), detouring);
   // Fix the heading reference during this rollout: looking back from an endpoint
   // beyond the carrot makes the original heading score flip by pi.
   const double target_heading = std::atan2(target.y - pose.y, target.x - pose.x);
   const double heading_error = std::abs(normalize_angle(target_heading - pose.yaw));
-  if (heading_error > config_.rotate_enter_angle) {
+  if (!detouring && heading_error > config_.rotate_enter_angle) {
     rotating_ = true;
-  } else if (heading_error < config_.rotate_exit_angle) {
+  } else if (detouring || heading_error < config_.rotate_exit_angle) {
     rotating_ = false;
   }
 
@@ -592,7 +714,7 @@ DwaCommand DwaTracker::compute(
   const auto approach = [](double current, double target_value, double step) {
       return current + std::clamp(target_value - current, -step, step);
     };
-  const int lo = std::max(0, closest_idx - config_.path_backward_points);
+  const int lo = closest_idx;
   const int hi = std::min(
     static_cast<int>(path_.size()) - 1,
     closest_idx + config_.path_forward_points);
@@ -603,15 +725,19 @@ DwaCommand DwaTracker::compute(
     for (double w : rotations) {
       double x = pose.x, y = pose.y, yaw = pose.yaw;
       double sim_v = measured.v, sim_w = measured.w;
-      double path_cost = 0.0, obs_cost = 0.0;
+      double path_cost = 0.0;
+      double clearance = std::numeric_limits<double>::infinity();
       bool collision = false;
       int steps = 0;
-      trajectory_collision(x, y, collision, obs_cost);
+      collision = trajectory_collision({x, y}, {x, y}, 0.0, clearance);
       for (double t = 0.0; t < config_.sim_time && !collision; ) {
         const double h = std::min(config_.sim_dt, config_.sim_time - t);
+        const double old_v = sim_v, old_w = sim_w;
         sim_v = approach(sim_v, v, config_.max_linear_accel * h);
         sim_w = approach(sim_w, w, config_.max_angular_accel * h);
-        std::tie(x, y, yaw) = predict_pose(x, y, yaw, sim_v, sim_w, h);
+        const DwaPoint from{x, y};
+        std::tie(x, y, yaw) = predict_pose(
+          x, y, yaw, (old_v + sim_v) / 2.0, (old_w + sim_w) / 2.0, h);
         double min_distance = std::numeric_limits<double>::infinity();
         if (lo == hi) {
           min_distance = point_distance({x, y}, path_[lo]);
@@ -624,7 +750,10 @@ DwaCommand DwaTracker::compute(
         }
         path_cost += min_distance;
         ++steps;
-        trajectory_collision(x, y, collision, obs_cost);
+        collision = trajectory_collision(
+          from, {x, y},
+          std::max(std::abs(old_v), std::abs(sim_v)) *
+          std::max(std::abs(old_w), std::abs(sim_w)) * h * h / 8.0, clearance);
         t += h;
       }
       if (collision) {
@@ -643,16 +772,21 @@ DwaCommand DwaTracker::compute(
         const double h = std::min(config_.sim_dt, stop_time - t);
         const double next_v = approach(sim_v, 0.0, config_.max_linear_accel * h);
         const double next_w = approach(sim_w, 0.0, config_.max_angular_accel * h);
+        const double curve_padding = std::abs(sim_v * sim_w) * h * h / 8.0;
+        const DwaPoint from{x, y};
         std::tie(x, y, yaw) = predict_pose(
           x, y, yaw, (sim_v + next_v) / 2.0, (sim_w + next_w) / 2.0, h);
         sim_v = next_v;
         sim_w = next_w;
-        trajectory_collision(x, y, collision, obs_cost);
+        collision = trajectory_collision(
+          from, {x, y},
+          curve_padding, clearance);
         t += h;
       }
       if (collision) {
         continue;
       }
+      const double obs_cost = std::isfinite(clearance) ? 1.0 / (0.1 + clearance) : 0.0;
       const double delta_v = (v - previous.v) / config_.max_linear;
       const double delta_w = (w - previous.w) / config_.max_angular;
       const double score = -config_.heading_weight * heading -

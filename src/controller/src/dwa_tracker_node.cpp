@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "controller/dwa_tracker.hpp"
+#include "controller/scan_obstacles.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,11 +14,13 @@
 #include <vector>
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometry_msgs/msg/pose_array.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "std_msgs/msg/string.hpp"
 #include "tf2/utils.h"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_listener.h"
@@ -65,16 +68,19 @@ public:
     pose_timeout_ = declare_parameter<double>("pose_timeout_sec", 0.25);
     future_tolerance_ = declare_parameter<double>("future_tolerance_sec", 0.02);
     clock_timeout_ = declare_parameter<double>("clock_timeout_sec", 0.30);
+    scan_topic_ = declare_parameter<std::string>("scan_topic", "/scan");
+    scan_timeout_ = declare_parameter<double>("scan_timeout_sec", 0.30);
+    scans_ = std::make_unique<ScanObstacles>(frame_);
     if (!std::isfinite(control_period) || control_period <= 0.0 ||
       !std::isfinite(tf_timeout_sec_) || tf_timeout_sec_ < 0.0 ||
       tf_timeout_sec_ >= control_period || !std::isfinite(goal_tolerance_) ||
       goal_tolerance_ <= 0.0 || frame_.empty() || base_.empty() ||
-      odom_topic_.empty() || odom_frame_.empty() ||
+      odom_topic_.empty() || odom_frame_.empty() || scan_topic_.empty() ||
       !std::isfinite(future_tolerance_) || future_tolerance_ < 0.0)
     {
       throw std::invalid_argument("Invalid DWA node timing, frame or topic parameters");
     }
-    for (double value : {odom_timeout_, pose_timeout_, clock_timeout_}) {
+    for (double value : {odom_timeout_, pose_timeout_, clock_timeout_, scan_timeout_}) {
       if (!std::isfinite(value) || value <= control_period || future_tolerance_ >= value) {
         throw std::invalid_argument("Invalid DWA input/clock timeout");
       }
@@ -124,7 +130,7 @@ public:
 
     config.dist_weight =
       declare_parameter<double>(
-      "dist_weight", 1.0);
+      "dist_weight", config.dist_weight);
 
     config.vel_weight =
       declare_parameter<double>(
@@ -136,7 +142,7 @@ public:
 
     config.obs_weight =
       declare_parameter<double>(
-      "obs_weight", 0.5);
+      "obs_weight", config.obs_weight);
 
     config.collision_penalty =
       declare_parameter<double>(
@@ -169,10 +175,14 @@ public:
     config.path_forward_points =
       declare_parameter<int>(
       "path_forward_points", 50);
+    config.progress_search_distance = declare_parameter<double>(
+      "progress_search_distance", config.progress_search_distance);
 
-    config.obstacle_check_radius_cells =
-      declare_parameter<int>(
-      "obstacle_check_radius_cells", 1);
+    config.robot_radius = declare_parameter<double>("robot_radius", config.robot_radius);
+    config.safety_margin = declare_parameter<double>("safety_margin", config.safety_margin);
+    config.preferred_clearance = declare_parameter<double>(
+      "preferred_clearance", config.preferred_clearance);
+    config.steering_samples = declare_parameter<int>("steering_samples", config.steering_samples);
 
     config.occupied_threshold =
       declare_parameter<int>(
@@ -194,6 +204,8 @@ public:
       create_publisher<geometry_msgs::msg::Twist>(
       "/cmd_vel_raw",
       rclcpp::QoS(1).reliable());
+    status_pub_ = create_publisher<std_msgs::msg::String>(
+      "/controller/dwa/status", rclcpp::QoS(1).reliable().transient_local());
 
     /*
      * Phase 4输出的最终路径。
@@ -203,6 +215,9 @@ public:
       "/plan",
       rclcpp::QoS(1).reliable(),
       [this](nav_msgs::msg::Path::ConstSharedPtr msg) {
+        if (!msg->poses.empty() && msg->poses.size() <= max_path_points_) {
+          candidate_path_ = msg;
+        }
         on_path(*msg);
       });
 
@@ -271,6 +286,14 @@ public:
       this,
       true);
 
+    obstacle_pub_ = create_publisher<geometry_msgs::msg::PoseArray>(
+      "/controller/dwa/obstacles", rclcpp::QoS(1));
+    scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
+      scan_topic_, rclcpp::SensorDataQoS().keep_last(1),
+      [this](sensor_msgs::msg::LaserScan::ConstSharedPtr msg) {
+        scans_->receive(std::move(msg));
+      });
+
     if (frame_.empty()) {
       RCLCPP_WARN(
         get_logger(),
@@ -311,10 +334,32 @@ private:
 
     previous_ = {0.0, 0.0};
     cmd_pub_->publish(cmd);
+    publish_status(reason);
     if (last_stop_reason_ != reason) {
       RCLCPP_WARN(get_logger(), "DWA stopped: %s", reason);
       last_stop_reason_ = reason;
     }
+  }
+
+  void publish_status(const char * code)
+  {
+    std_msgs::msg::String status;
+    status.data = code;
+    status_pub_->publish(status);
+  }
+
+  bool path_matches_goal(const nav_msgs::msg::Path & path) const
+  {
+    if (!has_goal_ || path.header.stamp.sec < 0 ||
+      path.header.stamp.nanosec >= 1000000000U)
+    {
+      return false;
+    }
+    const auto stamp = rclcpp::Time(path.header.stamp, get_clock()->get_clock_type()).nanoseconds();
+    // A* already preserves a nonzero Goal stamp in its Path. For an unstamped
+    // request, only accept a newly generated, stamped path after this callback.
+    return goal_request_stamp_ > 0 ? stamp == goal_request_stamp_ :
+           stamp >= goal_received_ros_.nanoseconds();
   }
   bool transform_pose_to_planning_frame(
     geometry_msgs::msg::PoseStamped input,
@@ -431,11 +476,16 @@ private:
   {
     if (msg.poses.empty()) {
       tracker_->clear_path();
+      publish_stop("EMPTY_PATH");
 
       RCLCPP_WARN(
         get_logger(),
         "Received empty /plan");
 
+      return;
+    }
+
+    if (!path_matches_goal(msg) || goal_reached_) {
       return;
     }
 
@@ -500,6 +550,12 @@ private:
       }
 
       path.push_back({x, y});
+    }
+
+    if (std::hypot(path.back().x - goal_x_, path.back().y - goal_y_) > goal_tolerance_) {
+      tracker_->clear_path();
+      publish_stop("PATH_GOAL_MISMATCH");
+      return;
     }
 
     try {
@@ -601,6 +657,19 @@ private:
 
   void on_goal(const geometry_msgs::msg::PoseStamped & msg)
   {
+    // Stop immediately while waiting for this request's own path. DDS may deliver
+    // Path before Goal, so keep one candidate and correlate by the A* request stamp.
+    tracker_->clear_path();
+    tracker_->clear_goal();
+    has_goal_ = false;
+    goal_reached_ = false;
+    publish_stop("NEW_GOAL");
+    if (msg.header.stamp.sec < 0 || msg.header.stamp.nanosec >= 1000000000U) {
+      return;
+    }
+    goal_request_stamp_ =
+      rclcpp::Time(msg.header.stamp, get_clock()->get_clock_type()).nanoseconds();
+    goal_received_ros_ = now();
     geometry_msgs::msg::PoseStamped goal_in_planning_frame;
 
     if (!transform_pose_to_planning_frame(
@@ -634,6 +703,9 @@ private:
     has_goal_ = true;
 
     tracker_->set_goal({goal_x_, goal_y_});
+    if (candidate_path_ && path_matches_goal(*candidate_path_)) {
+      on_path(*candidate_path_);
+    }
 
     RCLCPP_INFO(
       get_logger(),
@@ -654,6 +726,7 @@ private:
       (ros_time - last_ros_time_).seconds() > clock_timeout_))
     {
       odom_valid_ = false;
+      scans_->clear();
       last_ros_time_ = ros_time;
       last_clock_progress_ = steady_time;
       publish_stop("CLOCK_RESET");
@@ -668,11 +741,30 @@ private:
       std::chrono::duration<double>(steady_time - last_clock_progress_).count() > clock_timeout_)
     {
       odom_valid_ = false;
+      scans_->clear();
       publish_stop("CLOCK_UNAVAILABLE");
       return;
     }
     if (dt <= 0.0 || dt > max_control_dt_) {
       publish_stop("CONTROL_PERIOD_INVALID");
+      return;
+    }
+    if (scans_->refresh(*buffer_, ros_time, scan_timeout_, future_tolerance_)) {
+      geometry_msgs::msg::PoseArray debug;
+      debug.header.frame_id = frame_;
+      debug.header.stamp = scans_->stamp();
+      for (const auto & point : scans_->points()) {
+        geometry_msgs::msg::Pose pose;
+        pose.position.x = point.x;
+        pose.position.y = point.y;
+        pose.orientation.w = 1.0;
+        debug.poses.push_back(pose);
+      }
+      obstacle_pub_->publish(debug);
+      tracker_->set_obstacles(scans_->points());
+    }
+    if (!scans_->fresh(ros_time, scan_timeout_, future_tolerance_)) {
+      publish_stop("SCAN_UNAVAILABLE_OR_TIMEOUT");
       return;
     }
     if (!odom_valid_ || !fresh(odom_stamp_, odom_timeout_) ||
@@ -749,7 +841,8 @@ private:
     /*
      * 到目标点以后停车。
      */
-    if (dist_to_goal <= goal_tolerance_) {
+    if (goal_reached_ || dist_to_goal <= goal_tolerance_) {
+      goal_reached_ = true;
       publish_stop("GOAL_REACHED");
 
       RCLCPP_INFO_THROTTLE(
@@ -789,6 +882,7 @@ private:
     msg.angular.z = command.w;
 
     cmd_pub_->publish(msg);
+    publish_status("READY");
 
     RCLCPP_INFO_THROTTLE(
       get_logger(),
@@ -811,6 +905,11 @@ private:
   std::string base_;
 
   std::string odom_topic_, odom_frame_;
+  std::string scan_topic_;
+  double scan_timeout_;
+  std::unique_ptr<ScanObstacles> scans_;
+  rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr obstacle_pub_;
   double odom_timeout_, pose_timeout_, future_tolerance_, clock_timeout_;
   double max_control_dt_;
   bool odom_valid_ = false, have_ros_time_ = false;
@@ -830,6 +929,10 @@ private:
   double goal_y_ = 0.0;
 
   bool has_goal_ = false;
+  bool goal_reached_ = false;
+  int64_t goal_request_stamp_ = 0;
+  rclcpp::Time goal_received_ros_{0, 0, RCL_ROS_TIME};
+  nav_msgs::msg::Path::ConstSharedPtr candidate_path_;
 
   std::unique_ptr<DwaTracker> tracker_;
 
@@ -837,6 +940,7 @@ private:
   std::unique_ptr<tf2_ros::TransformListener> listener_;
 
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
 
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_sub_;

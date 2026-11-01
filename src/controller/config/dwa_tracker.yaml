@@ -27,6 +27,8 @@ dwa_controller:
     pose_timeout_sec: 0.25
     future_tolerance_sec: 0.02
     clock_timeout_sec: 0.30
+    scan_topic: /scan
+    scan_timeout_sec: 0.30
 
     # ==============================
     # 到点判定
@@ -49,20 +51,20 @@ dwa_controller:
     rotate_enter_angle: 0.60
     rotate_exit_angle: 0.35
 
-    sim_time: 1.2
+    sim_time: 3.0
     sim_dt: 0.05
 
     # ==============================
     # 评分权重
     # ==============================
 
-    heading_weight: 0.6
-    dist_weight: 1.0
+    heading_weight: 0.3
+    dist_weight: 2.0
     vel_weight: 0.1
-    path_weight: 4.0 # Mean trajectory distance, no longer a sum.
+    path_weight: 0.7 # Mean trajectory distance, no longer a sum.
     smooth_weight: 0.8
     # Keep obstacle cost active; collision trajectories are also hard-rejected.
-    obs_weight: 0.5
+    obs_weight: 0.15
 
     collision_penalty: 50.0
 
@@ -70,8 +72,8 @@ dwa_controller:
     # 前视点
     # ==============================
 
-    min_lookahead: 0.20
-    max_lookahead: 0.35
+    min_lookahead: 0.50
+    max_lookahead: 1.0
     lookahead_ratio: 0.50 # Multiplies goal distance, not velocity.
 
     # ==============================
@@ -85,17 +87,20 @@ dwa_controller:
     # 路径搜索范围
     # ==============================
 
-    path_backward_points: 10
+    path_backward_points: 10 # Legacy input; tracking progress never moves backwards.
     path_forward_points: 50
+    progress_search_distance: 1.0
 
     # ==============================
     # 障碍检查
     # ==============================
 
-    # 保持你原代码：
-    # -1 ~ +1
-    # 即3x3
-    obstacle_check_radius_cells: 1
+    # Same configured envelope as planning_grid; verify the deployed arm/stowed geometry.
+    # Inflated static cells get no extra dilation.
+    robot_radius: 0.355
+    safety_margin: 0.02
+    preferred_clearance: 0.08
+    steering_samples: 36
 
     # 保持你原来的：
     # val < 0 || val > 50

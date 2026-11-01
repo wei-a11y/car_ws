@@ -116,7 +116,6 @@ TEST(DwaTracker, BrakingBeyondPredictionHorizonIsCollisionChecked)
   DwaConfig cfg;
   cfg.sim_time = 0.05;
   cfg.sim_dt = 0.005;
-  cfg.obstacle_check_radius_cells = 0;
   DwaTracker tracker{cfg};
   prepare(tracker);
   DwaGrid grid;
@@ -142,6 +141,109 @@ TEST(DwaTracker, RejectsNonFiniteWeightsAndInvalidAcceleration)
   cfg = DwaConfig{};
   cfg.max_angular_accel = 0.0;
   EXPECT_THROW(controller::validate_config(cfg), std::invalid_argument);
+}
+
+TEST(DwaTracker, ScanEnvelopeHardRejectsEvenWithZeroObstacleWeight)
+{
+  DwaConfig cfg;
+  cfg.obs_weight = 0.0;
+  DwaTracker tracker{cfg};
+  prepare(tracker);
+  tracker.set_obstacles({{0.0, cfg.robot_radius + cfg.safety_margin - 0.001}});
+  const auto cmd = tracker.compute({0, 0, 0}, 2.0, {0, 0}, {0, 0}, 0.05);
+  EXPECT_STREQ(tracker.status(), "NO_VALID_TRAJECTORY");
+  EXPECT_DOUBLE_EQ(cmd.v, 0.0);
+  EXPECT_DOUBLE_EQ(cmd.w, 0.0);
+}
+
+TEST(DwaTracker, WholeSweptTrajectoryCheckedBetweenPredictionSamples)
+{
+  DwaConfig cfg;
+  cfg.max_linear = 1.0;
+  cfg.max_linear_accel = 2.0;
+  cfg.max_angular = 0.01;
+  cfg.sim_time = cfg.sim_dt = 1.0;
+  DwaTracker tracker{cfg};
+  prepare(tracker);
+  tracker.set_obstacles({{0.5, 0.0}});  // Start/end of the chord both clear.
+  const auto cmd = tracker.compute({0, 0, 0}, 2.0, {1, 0}, {1, 0}, 0.05);
+  EXPECT_STREQ(tracker.status(), "NO_VALID_TRAJECTORY");
+  EXPECT_DOUBLE_EQ(cmd.v, 0.0);
+}
+
+TEST(DwaTracker, InflatedStaticNeighborIsNotDilatedAgain)
+{
+  DwaTracker tracker{DwaConfig{}};
+  prepare(tracker);
+  auto grid = free_grid();
+  grid.data[41 * grid.width + 40] = 100;  // Adjacent cell, centre cell is free.
+  tracker.set_grid(grid);
+  const auto cmd = tracker.compute({0.01, 0.01, 0}, 2.0, {0, 0}, {0, 0}, 0.05);
+  EXPECT_STREQ(tracker.status(), "READY");
+  EXPECT_GT(cmd.v, 0.0);
+}
+
+TEST(DwaTracker, DynamicObstacleAlsoCheckedThroughoutBraking)
+{
+  DwaConfig cfg;
+  cfg.sim_time = 0.05;
+  DwaTracker tracker{cfg};
+  prepare(tracker);
+  tracker.set_obstacles({{cfg.robot_radius + cfg.safety_margin + 0.012, 0.0}});
+  const auto cmd = tracker.compute({0, 0, 0}, 2.0, {0.1, 0}, {0.1, 0}, 0.05);
+  EXPECT_STREQ(tracker.status(), "NO_VALID_TRAJECTORY");
+  EXPECT_DOUBLE_EQ(cmd.v, 0.0);
+}
+
+TEST(DwaTracker, ClosedLoopDetoursAndReturnsWithoutStopGo)
+{
+  for (double side : {-1.0, 1.0}) {
+    DwaConfig cfg;
+    cfg.max_linear = 0.20;
+    cfg.max_angular = 0.50;
+    DwaTracker tracker{cfg};
+    tracker.set_grid(free_grid());
+    std::vector<controller::DwaPoint> path, obstacles;
+    for (int i = 0; i <= 60; ++i) {
+      path.push_back({i * 0.05, 0.0});
+    }
+    tracker.set_path(path);
+    for (int i = 0; i < 32; ++i) {
+      const double a = i * 2.0 * 3.141592653589793 / 32;
+      obstacles.push_back({1.2 + 0.18 * std::cos(a), side * 0.03 + 0.18 * std::sin(a)});
+    }
+    tracker.set_obstacles(obstacles);
+    controller::DwaPose pose{0.0, 0.0, 0.0};
+    DwaCommand previous{0, 0};
+    double max_deviation = 0.0;
+    int reversals = 0;
+    double last_turn = 0.0;
+    for (int i = 0; i < 1000 && std::hypot(3.0 - pose.x, pose.y) > 0.15; ++i) {
+      const auto cmd = tracker.compute(
+        pose, std::hypot(3.0 - pose.x, pose.y), previous, previous, 0.05);
+      ASSERT_STREQ(tracker.status(), "READY");
+      EXPECT_FALSE(cmd.v == 0.0 && cmd.w == 0.0);
+      EXPECT_LE(std::abs(cmd.v - previous.v), cfg.max_linear_accel * 0.05 + 1e-9);
+      EXPECT_LE(std::abs(cmd.w - previous.w), cfg.max_angular_accel * 0.05 + 1e-9);
+      if (std::abs(cmd.w) > 0.05) {
+        if (last_turn * cmd.w < 0.0) {++reversals;}
+        last_turn = cmd.w;
+      }
+      std::tie(pose.x, pose.y, pose.yaw) = controller::predict_pose(
+        pose.x, pose.y, pose.yaw, cmd.v, cmd.w, 0.05);
+      for (const auto & p : obstacles) {
+        ASSERT_GT(
+          std::hypot(p.x - pose.x, p.y - pose.y),
+          cfg.robot_radius + cfg.safety_margin);
+      }
+      previous = cmd;
+      max_deviation = std::max(max_deviation, std::abs(pose.y));
+    }
+    EXPECT_GT(max_deviation, 0.5);
+    EXPECT_LE(std::hypot(3.0 - pose.x, pose.y), 0.15);
+    EXPECT_LT(std::abs(pose.y), 0.05);
+    EXPECT_LE(reversals, 3);  // Turn out, return, straighten; no rapid left/right cycling.
+  }
 }
 
 TEST(DwaTracker, StraightPathConvergesWithDelayedVelocityFeedback)
@@ -236,6 +338,55 @@ TEST(DwaTracker, TenHzDelayedFeedbackAndMotorLagCruiseWithoutStopStart)
   ASSERT_GT(cruise_count, 10);
   EXPECT_GT(cruise_sum / cruise_count, 0.17);
   EXPECT_GT(pose.x, 1.0);
+}
+
+TEST(DwaTracker, ProgressNeverRegressesAfterDetourOrRepeatedPath)
+{
+  DwaTracker tracker{DwaConfig{}};
+  prepare(tracker);
+  tracker.compute({0.8, 0.0, 0.0}, 1.2, {0, 0}, {0, 0}, 0.05);
+  const double progress = tracker.progress();
+  ASSERT_NEAR(progress, 0.8, 1e-6);
+  tracker.compute({0.4, 0.6, 0.0}, 1.7, {0, 0}, {0, 0}, 0.05);
+  EXPECT_GE(tracker.progress(), progress);
+  tracker.set_path({{0, 0}, {1, 0}, {2, 0}});
+  EXPECT_GE(tracker.progress(), progress);
+  tracker.clear_path();
+  tracker.set_path({{0, 0}, {0, 1}});
+  EXPECT_DOUBLE_EQ(tracker.progress(), 0.0);
+}
+
+TEST(DwaTracker, NearbyLaterBranchDoesNotJumpPastLoop)
+{
+  DwaTracker tracker{DwaConfig{}};
+  tracker.set_grid(free_grid());
+  tracker.set_path({{0, 0}, {2, 0}, {2, 1}, {0, 1}, {0.1, 0.05}, {3, 0.05}});
+  tracker.compute({0.1, 0.04, 0.0}, 2.9, {0, 0}, {0, 0}, 0.05);
+  EXPECT_NEAR(tracker.progress(), 0.1, 1e-6);
+  EXPECT_EQ(tracker.last_closest_index(), 0);
+}
+
+TEST(DwaTracker, SparsePathLookaheadAdvancesContinuouslyToGoal)
+{
+  DwaConfig cfg;
+  cfg.max_linear = 0.2;
+  DwaTracker tracker{cfg};
+  prepare(tracker);
+  controller::DwaPose pose{0, 0.08, 0};
+  DwaCommand previous{0, 0};
+  double progress = 0.0;
+  for (int i = 0; i < 500 && std::hypot(2.0 - pose.x, pose.y) > 0.15; ++i) {
+    const auto cmd = tracker.compute(
+      pose, std::hypot(2.0 - pose.x, pose.y),
+      previous, previous, 0.05);
+    ASSERT_STREQ(tracker.status(), "READY");
+    ASSERT_GE(tracker.progress(), progress);
+    progress = tracker.progress();
+    std::tie(pose.x, pose.y, pose.yaw) = controller::predict_pose(
+      pose.x, pose.y, pose.yaw, cmd.v, cmd.w, 0.05);
+    previous = cmd;
+  }
+  EXPECT_LE(std::hypot(2.0 - pose.x, pose.y), 0.15);
 }
 
 }  // namespace

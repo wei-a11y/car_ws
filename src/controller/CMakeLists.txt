@@ -92,11 +92,19 @@ add_executable(
   src/dwa_tracker_node.cpp
 )
 
+add_library(scan_obstacles src/scan_obstacles.cpp)
+target_compile_features(scan_obstacles PUBLIC cxx_std_17)
+target_include_directories(scan_obstacles PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+ament_target_dependencies(scan_obstacles rclcpp sensor_msgs tf2 tf2_ros tf2_geometry_msgs)
+
 target_link_libraries(
   dwa_tracker_node
   tf2::tf2
   tf2_geometry_msgs::tf2_geometry_msgs
   dwa_tracker_core
+  scan_obstacles
 )
 
 ament_target_dependencies(
@@ -104,6 +112,8 @@ ament_target_dependencies(
   rclcpp
   geometry_msgs
   nav_msgs
+  sensor_msgs
+  std_msgs
   tf2
   tf2_ros
   tf2_geometry_msgs
@@ -164,6 +174,7 @@ install(
   TARGETS
     lqr_tracker_core
     dwa_tracker_core
+    scan_obstacles
     safety_gate_core
 
   EXPORT
@@ -221,12 +232,16 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_dwa_tracker test/test_dwa_tracker.cpp)
   target_link_libraries(test_dwa_tracker dwa_tracker_core)
+  ament_add_gtest(test_scan_obstacles test/test_scan_obstacles.cpp)
+  target_link_libraries(test_scan_obstacles scan_obstacles)
 
   ament_add_pytest_test(test_dwa_tracker_node test/test_dwa_tracker_node.py
     TIMEOUT 90
     ENV
       "DWA_EXECUTABLE=$<TARGET_FILE:dwa_tracker_node>"
       "DWA_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/config/dwa_tracker.yaml"
+      "GATE_EXECUTABLE=$<TARGET_FILE:safety_gate_node>"
+      "GATE_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/config/safety_gate.yaml"
       "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
       "ROS_LOCALHOST_ONLY=1"
   )
