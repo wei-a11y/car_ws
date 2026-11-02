@@ -1,0 +1,25 @@
+# Mock/RViz demonstration only, not validated hardware or collision-free poses.
+# Arm order: arm_1_joint ... arm_5_joint (rad).
+# Gripper order: clamp_left_joint, clamp_right_joint (m; negative opens).
+# The slide stays at its existing initial position and is never commanded.
+execution_timeout_margin_sec: 5.0
+poses:
+  HOME:
+    positions: [0.0, 0.3, -0.6, 0.3, 0.0]
+    duration_sec: 3.0
+  PRE_GRASP:
+    positions: [0.0, 1.5, -1.5, 0.0, 0.0]
+    duration_sec: 3.0
+  FORWARD:
+    positions: [0.0, 2.2, -2.2, 0.0, 0.0]
+    duration_sec: 3.0
+  RETRACT:
+    positions: [0.0, 0.3, -0.6, 0.3, 0.0]
+    duration_sec: 3.0
+gripper:
+  OPEN:
+    positions: [-0.025, -0.025]
+    duration_sec: 1.0
+  CLOSE:
+    positions: [0.0, 0.0]
+    duration_sec: 1.0

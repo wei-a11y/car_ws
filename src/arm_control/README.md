@@ -1,7 +1,7 @@
 # 真实小车 + RViz 虚拟机械臂（阶段 1～5）
 
-此入口只提供模型、Mock 关节控制、关节反馈和单关节测试。没有抓取姿态、
-抓取流程或 task 联动，不依赖 Gazebo、MoveIt 规划或真实机械臂驱动。
+此入口提供模型、Mock 关节控制、关节反馈、单关节测试和手动启动的固定动作测试。
+没有 task 联动，不依赖 Gazebo、MoveIt 规划或真实机械臂驱动。
 硬件驱动、真实零位和反馈：**待机械臂到货后实车验证**。
 
 ## 已核对的模型与接口
@@ -94,11 +94,43 @@ ros2 run arm_control test_virtual_joint --joint clamp_left_joint --position 0.0
 `control_msgs/action/FollowJointTrajectory`。
 Mock 硬件只注册虚拟机械臂，不注册轮关节，不发布 `/cmd_vel` 或 `/odom`。
 
+## 固定动作测试
+
+先启动现有虚拟机械臂入口，另一个终端加载环境后运行：
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 run arm_control fixed_grasp_test
+```
+
+启动后执行一次 `HOME -> OPEN -> PRE_GRASP -> FORWARD -> CLOSE -> RETRACT`。
+每步都等待 FollowJointTrajectory 返回 SUCCEEDED 且 error_code=0，才发送下一步。
+拒绝、失败、超时或 Ctrl-C 会停止序列并取消尚在执行的目标，不会自动收回或继续。
+正常完成返回 0，运行失败返回 1，配置错误返回 2。
+不要同时运行其他机械臂命令工具，以免轨迹相互抢占。
+
+固定角度及运动时间在 `config/fixed_grasp.yaml`，机械臂顺序为
+`arm_1_joint`～`arm_5_joint`（rad），夹爪为左、右指（m）。
+OPEN 为 `[-0.025, -0.025]`，CLOSE 为 `[0, 0]`。
+RETRACT 默认回到 HOME 角度，夹爪保持闭合；滑台不发送命令。
+修改源码配置时可显式传入文件，无需重新安装配置：
+
+```bash
+ros2 run arm_control fixed_grasp_test --config "$PWD/src/arm_control/config/fixed_grasp.yaml"
+```
+
+默认值是仅供 Mock/RViz 的演示姿态，不代表真实机械臂或碰撞检查已经通过。
+根据当前 URDF、滑台为零时的 FK，`arm_5_link` 相对 `base_link` 的
+HOME/PRE_GRASP/FORWARD 的 x 约为 0.4496/0.5811/0.6531 m；这是末端链接原点，
+不等于实际夹持中心。关节插值不保证末端走直线。
+先观察各姿态和过渡路径，再调整 YAML；真实抓取和负载能力待硬件到货后验证。
+
 ## 回归验证
 
 ```bash
 colcon test --packages-select arm_control \
-  --ctest-args -R 'test_virtual_description|test_virtual_arm'
+  --ctest-args -R 'test_virtual_description|test_virtual_arm|test_fixed_grasp'
 colcon test-result --test-result-base build/arm_control --verbose
 ```
 
