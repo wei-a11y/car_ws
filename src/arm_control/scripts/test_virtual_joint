@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+# Copyright 2026 car_ws contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Move one virtual joint, holding the other joints in its controller group."""
+import argparse
+import math
+from pathlib import Path
+import time
+
+from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_share_directory
+from control_msgs.action import FollowJointTrajectory
+from controller_manager_msgs.srv import ListControllers
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import JointState
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+from arm_control.description import ARM_JOINTS, GRIPPER_JOINTS, joint_bounds
+
+
+def wait(node, future, timeout):
+    rclpy.spin_until_future_complete(node, future, timeout_sec=timeout)
+    if not future.done():
+        raise RuntimeError('Virtual controller response timed out')
+    return future.result()
+
+
+def wait_active_controller(node, name):
+    client = node.create_client(ListControllers, '/virtual_arm/controller_manager/list_controllers')
+    try:
+        if not client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError('Virtual controller manager is unavailable')
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            response = wait(node, client.call_async(ListControllers.Request()), 1.0)
+            if any(c.name == name and c.state == 'active' for c in response.controller):
+                return
+            rclpy.spin_once(node, timeout_sec=0.05)
+        raise RuntimeError(f'Virtual controller {name} did not become active')
+    finally:
+        node.destroy_client(client)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--joint', required=True, choices=ARM_JOINTS + GRIPPER_JOINTS)
+    parser.add_argument('--position', required=True, type=float)
+    parser.add_argument('--duration', type=float, default=2.0)
+    args = parser.parse_args()
+    urdf = Path(get_package_share_directory('car_description')) / 'urdf/car_urdf.urdf'
+    lower, upper = joint_bounds(urdf)[args.joint]
+    if not math.isfinite(args.position) or not lower <= args.position <= upper:
+        parser.error(f'{args.joint} position must be within [{lower}, {upper}]')
+    if not math.isfinite(args.duration) or not 1.0 <= args.duration <= 30.0:
+        parser.error('duration must be between 1 and 30 seconds')
+    group = ARM_JOINTS if args.joint in ARM_JOINTS else GRIPPER_JOINTS
+    controller = 'arm_controller' if args.joint in ARM_JOINTS else 'gripper_controller'
+    rclpy.init(args=[])
+    node = Node('test_virtual_joint', parameter_overrides=[])
+    received = []
+    node.create_subscription(JointState, '/virtual_arm/joint_states', received.append,
+                             qos_profile_sensor_data)
+    client = ActionClient(node, FollowJointTrajectory,
+                          f'/virtual_arm/{controller}/follow_joint_trajectory')
+    handle = None
+    result = 1
+    try:
+        deadline = time.monotonic() + 5.0
+        while not received and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+        if not received:
+            raise RuntimeError('No /virtual_arm/joint_states; start virtual_arm launch first')
+        wait_active_controller(node, controller)
+        if not client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError('Virtual trajectory action is unavailable')
+        state = received[-1]
+        positions = dict(zip(state.name, state.position))
+        age = (node.get_clock().now().nanoseconds -
+               state.header.stamp.sec * 10**9 - state.header.stamp.nanosec) / 1e9
+        if not 0.0 <= age <= 0.5 or any(
+                name not in positions or not math.isfinite(positions[name]) for name in group):
+            raise RuntimeError('Virtual feedback is incomplete, nonfinite or stale')
+        target = [args.position if name == args.joint else positions[name] for name in group]
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = list(group)
+        point = JointTrajectoryPoint(positions=target)
+        total_ns = int(args.duration * 1e9)
+        point.time_from_start.sec, point.time_from_start.nanosec = divmod(total_ns, 10**9)
+        goal.trajectory.points = [point]
+        handle = wait(node, client.send_goal_async(goal), 5.0)
+        if not handle.accepted:
+            raise RuntimeError('Virtual controller rejected the goal')
+        outcome = wait(node, handle.get_result_async(), args.duration + 5.0)
+        if (outcome.status != GoalStatus.STATUS_SUCCEEDED or outcome.result.error_code != 0):
+            raise RuntimeError(f'Virtual trajectory failed: {outcome.result.error_string}')
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            actual = dict(zip(received[-1].name, received[-1].position))
+            if all(abs(actual.get(name, math.inf) - value) < 1e-4
+                   for name, value in zip(group, target)):
+                node.get_logger().info(
+                    f'VIRTUAL ONLY: {args.joint} reached {args.position}; other group joints held')
+                result = 0
+                break
+        if result:
+            raise RuntimeError('Virtual joint endpoint feedback did not match the target')
+    except (RuntimeError, KeyboardInterrupt) as error:
+        node.get_logger().error(str(error))
+        if handle is not None and handle.accepted:
+            try:
+                wait(node, handle.cancel_goal_async(), 2.0)
+            except RuntimeError as cancel_error:
+                node.get_logger().error(f'Virtual cancellation unconfirmed: {cancel_error}')
+    finally:
+        client.destroy()
+        node.destroy_node()
+        rclpy.shutdown()
+    return result
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

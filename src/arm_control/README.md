@@ -1,0 +1,107 @@
+# 真实小车 + RViz 虚拟机械臂（阶段 1～5）
+
+此入口只提供模型、Mock 关节控制、关节反馈和单关节测试。没有抓取姿态、
+抓取流程或 task 联动，不依赖 Gazebo、MoveIt 规划或真实机械臂驱动。
+硬件驱动、真实零位和反馈：**待机械臂到货后实车验证**。
+
+## 已核对的模型与接口
+
+- 模型直接读取 `car_description/urdf/car_urdf.urdf`，不复制或修改源几何。
+- TF 链是 `base_footprint -> base_link -> arm_base_link -> arm_1_link ... arm_5_link`，
+  两指和机械臂相机安装链接在末端；未启动相机节点。
+- 五个旋转关节为 `arm_1_joint`～`arm_5_joint`，单位 rad；
+  两指 `clamp_left_joint`、`clamp_right_joint` 为平移关节，单位 m，负值张开。
+- 滑台 `arm_base_joint` 沿车体 Y 轴运动，本阶段只提供状态并保持初始值，
+  不开放其命令接口。
+- 初始位置来自本包 `config/initial_positions.yaml`，仅为显示初始化，不代表 HOME。
+- 原 URDF 的 effort/velocity 为零。Mock 不模拟电机动力学，也不作为实机限值依据。
+
+## 构建与启动
+
+在 `car_ws` 根目录：
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+colcon build --packages-select arm_control
+source install/setup.bash
+ros2 launch arm_control virtual_arm_navigation.launch.py
+```
+
+该命令**替代** `ros2 launch bringup navigation.launch.py`，不要两者同时运行。
+切换前结束旧导航的 launch；真实底盘、雷达等原有驱动继续按原方式启动。
+原导航参数仍由其 launch 声明，例如：
+
+```bash
+ros2 launch arm_control virtual_arm_navigation.launch.py \
+  controller_type:=dwa map_yaml:=/absolute/path/to/room.yaml
+```
+
+外层 launch 原样包含 `bringup/navigation.launch.py`，只对现有根节点
+`/joint_state_publisher` 注入 `source_list` 和系统时间参数。
+现有 RSP 和 RViz 各启动一次；没有第二个 RSP、没有额外静态底盘 TF。
+所有组件使用 `use_sim_time=false`。保留真实 `map -> odom -> base_footprint` 定位链。
+
+`virtual_arm.launch.py` 只启动 Mock 控制器，不启动 RSP/JSP/RViz；单独追加到
+已经运行、没有配置 source_list 的旧导航入口时，模型不会收到虚拟关节变化。
+
+## 发布来源
+
+| 数据 | 唯一职责 |
+| --- | --- |
+| `/virtual_arm/joint_states` | Mock 的 joint_state_broadcaster；只含八个机械臂/滑台/夹爪关节 |
+| `/joint_states` | 原 joint_state_publisher 汇总输入；保留其他模型关节的原显示行为 |
+| 机器人模型 TF | 原 robot_state_publisher；根据汇总关节状态发布 |
+| `map -> odom`、`odom -> base_footprint` | 原真实底盘定位节点，虚拟控制器不发布 |
+
+多个节点发布不同 TF 边是正常的；应检查同一 child frame 是否存在多个发布来源。
+不要同时启动 display、MoveIt demo、Gazebo 或另一个 joint_state_publisher。
+本入口不接管外部硬件驱动已有的其他关节发布者；若运行环境还存在额外
+`/joint_states` 发布者，需先核对其关节所有权，不能直接认定没有冲突。
+
+JSP 会缓存最后一次输入并持续发布，因此其输出的时间戳不代表虚拟控制器仍在线；
+阶段 1～5 的显示验收还应确认原始 `/virtual_arm/joint_states` 持续更新。
+
+## 单关节验证
+
+先检查发布源与控制器：
+
+```bash
+ros2 topic info /joint_states -v
+ros2 topic info /virtual_arm/joint_states -v
+ros2 param get /joint_state_publisher source_list
+ros2 control list_controllers -c /virtual_arm/controller_manager
+ros2 topic echo /virtual_arm/joint_states --once
+ros2 run tf2_ros tf2_echo base_link arm_5_link
+```
+
+预期全局 `/joint_states` 只有现有 JSP 一个发布者；原始虚拟状态只有一个广播器。
+三个虚拟控制器均应 active。RSP 的机械臂 TF 随模拟位置变化，随真实小车位置移动。
+
+单关节工具只访问 `/virtual_arm`，每次发送控制器组的完整位置向量，
+其余关节保持最新反馈位置；验证 Action 结果和终点反馈，不自动执行动作序列。
+
+```bash
+ros2 run arm_control test_virtual_joint --joint arm_1_joint --position 0.1
+ros2 run arm_control test_virtual_joint --joint arm_1_joint --position 0.0
+ros2 run arm_control test_virtual_joint --joint clamp_left_joint --position -0.01
+ros2 run arm_control test_virtual_joint --joint clamp_left_joint --position 0.0
+```
+
+机械臂与夹爪 Action 分别为
+`/virtual_arm/arm_controller/follow_joint_trajectory` 和
+`/virtual_arm/gripper_controller/follow_joint_trajectory`，均为
+`control_msgs/action/FollowJointTrajectory`。
+Mock 硬件只注册虚拟机械臂，不注册轮关节，不发布 `/cmd_vel` 或 `/odom`。
+
+## 回归验证
+
+```bash
+colcon test --packages-select arm_control \
+  --ctest-args -R 'test_virtual_description|test_virtual_arm'
+colcon test-result --test-result-base build/arm_control --verbose
+```
+
+ROS 集成测试使用隔离 ROS_DOMAIN_ID，只启动 Mock、JSP 和 RSP；
+覆盖七个可控关节、唯一发布者、TF 角度/平移、底盘 TF 改变后机械臂随动，
+以及非法/轮关节指令拒绝。不会启动真实导航或底盘驱动。

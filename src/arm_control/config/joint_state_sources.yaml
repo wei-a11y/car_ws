@@ -1,0 +1,7 @@
+# Applied by the outer launch only to the existing root joint_state_publisher.
+# The namespace-local broadcaster never publishes directly on /joint_states.
+/joint_state_publisher:
+  ros__parameters:
+    use_sim_time: false
+    rate: 30
+    source_list: [/virtual_arm/joint_states]

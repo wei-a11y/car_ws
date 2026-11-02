@@ -1,0 +1,10 @@
+# Display initialization only; these values are not a validated HOME/grasp pose.
+initial_positions:
+  arm_base_joint: 0.0
+  arm_1_joint: 0.0
+  arm_2_joint: 0.0
+  arm_3_joint: 0.0
+  arm_4_joint: 0.0
+  arm_5_joint: 0.0
+  clamp_left_joint: 0.0
+  clamp_right_joint: 0.0

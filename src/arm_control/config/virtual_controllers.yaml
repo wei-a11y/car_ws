@@ -1,0 +1,36 @@
+/virtual_arm/controller_manager:
+  ros__parameters:
+    use_sim_time: false
+    update_rate: 50
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    arm_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+    gripper_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+/virtual_arm/joint_state_broadcaster:
+  ros__parameters:
+    use_sim_time: false
+    use_local_topics: true
+    joints: [arm_base_joint, arm_1_joint, arm_2_joint, arm_3_joint, arm_4_joint, arm_5_joint,
+             clamp_left_joint, clamp_right_joint]
+    interfaces: [position, velocity]
+
+/virtual_arm/arm_controller:
+  ros__parameters:
+    use_sim_time: false
+    joints: [arm_1_joint, arm_2_joint, arm_3_joint, arm_4_joint, arm_5_joint]
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    allow_partial_joints_goal: false
+    open_loop_control: false
+
+/virtual_arm/gripper_controller:
+  ros__parameters:
+    use_sim_time: false
+    joints: [clamp_left_joint, clamp_right_joint]
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    allow_partial_joints_goal: false
+    open_loop_control: false
