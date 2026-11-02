@@ -10,6 +10,7 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
+from rclpy.clock import Clock, ClockType
 
 
 class GoalSelector(Node):
@@ -22,9 +23,11 @@ class GoalSelector(Node):
         self.declare_parameter('repeat_count', 3)
         self.declare_parameter('publish_interval', 0.5)
         self.declare_parameter('subscriber_wait_timeout', 10.0)
+        self.declare_parameter('planner_node', '/planner')
 
         self.target = str(self.get_parameter('target').value).strip().upper()
         self.frame_id = str(self.get_parameter('frame_id').value).strip()
+        self.planner_node = str(self.get_parameter('planner_node').value).strip()
         self.repeat_count = int(self.get_parameter('repeat_count').value)
         self.publish_interval = float(self.get_parameter('publish_interval').value)
         self.subscriber_wait_timeout = float(
@@ -33,11 +36,13 @@ class GoalSelector(Node):
 
         if not self.frame_id:
             raise ValueError('frame_id 不能为空')
+        if not self.planner_node.startswith('/') or self.planner_node == '/':
+            raise ValueError('planner_node 必须是完整节点名，例如 /planner')
         if self.repeat_count < 1:
             raise ValueError('repeat_count 必须至少为 1')
-        if self.publish_interval <= 0.0:
+        if not math.isfinite(self.publish_interval) or self.publish_interval <= 0.0:
             raise ValueError('publish_interval 必须大于 0')
-        if self.subscriber_wait_timeout <= 0.0:
+        if not math.isfinite(self.subscriber_wait_timeout) or self.subscriber_wait_timeout <= 0.0:
             raise ValueError('subscriber_wait_timeout 必须大于 0')
 
         config_arg = str(self.get_parameter('config_file').value).strip()
@@ -85,24 +90,35 @@ class GoalSelector(Node):
         self.start_time = time.monotonic()
         self.sent_count = 0
         self.done = False
-        self.timer = self.create_timer(self.publish_interval, self._tick)
+        self.failed = False
+        # Discovery/clock timeouts must still run when simulation time is absent or paused.
+        self.timer = self.create_timer(
+            self.publish_interval, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
         self.get_logger().info(
             f'已选择目标 {self.target}: frame={self.frame_id}, '
             f'x={self.x:.3f}, y={self.y:.3f}, yaw={self.yaw:.3f} rad。'
-            '等待 /goal_pose 订阅者连接……'
+            f'等待 {self.planner_node} 订阅 {self.publisher.topic_name}……'
         )
 
     def _tick(self):
         if self.done:
             return
 
-        if self.publisher.get_subscription_count() == 0:
+        planner_connected = any(
+            f'{info.node_namespace.rstrip("/")}/{info.node_name}' == self.planner_node
+            and info.topic_type == 'geometry_msgs/msg/PoseStamped'
+            for info in self.get_subscriptions_info_by_topic(self.publisher.topic_name)
+        )
+        if (not planner_connected or self.publisher.get_subscription_count() == 0 or
+                self.get_clock().now().nanoseconds <= 0):
             elapsed = time.monotonic() - self.start_time
             if elapsed >= self.subscriber_wait_timeout:
                 self.get_logger().error(
-                    '等待 /goal_pose 订阅者超时。请先启动导航，再运行 goal_selector。'
+                    f'等待 planner {self.planner_node} 订阅 {self.publisher.topic_name} '
+                    '或有效 ROS 时钟超时。请检查导航和 use_sim_time。'
                 )
+                self.failed = True
                 self.done = True
                 self.timer.cancel()
             return
@@ -120,7 +136,7 @@ class GoalSelector(Node):
         self.publisher.publish(msg)
         self.sent_count += 1
         self.get_logger().info(
-            f'已发布目标 {self.target} 到 /goal_pose '
+            f'已发布目标 {self.target} 到 {self.publisher.topic_name} '
             f'({self.sent_count}/{self.repeat_count})'
         )
 
@@ -133,18 +149,23 @@ class GoalSelector(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = None
+    result = 0
     try:
         node = GoalSelector()
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.2)
+        if node.failed:
+            result = 1
     except (ValueError, TypeError) as exc:
         print(f'[goal_selector] 配置错误：{exc}')
+        result = 1
     finally:
         if node is not None:
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+    return result
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
