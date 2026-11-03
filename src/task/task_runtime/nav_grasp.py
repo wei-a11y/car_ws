@@ -1,0 +1,390 @@
+# Copyright 2026 car_ws contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Accept goal requests automatically and forward each task to navigation once."""
+from copy import deepcopy
+import json
+import math
+import signal
+import time
+import uuid
+
+from diagnostic_msgs.msg import DiagnosticArray
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry, Path
+from rcl_interfaces.msg import ParameterDescriptor
+import rclpy
+from rclpy.clock import Clock, ClockType
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
+from rclpy.time import Time
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformException, TransformListener
+
+from task_runtime.node import angle_error, stamp_ns, yaw_of
+
+
+class NavGraspTask(Node):
+    """Wait for requests, gate grasp on arrival/stop, and retain each terminal result."""
+
+    def __init__(self):
+        super().__init__('nav_grasp_task')
+        defaults = dict(
+            planning_frame='map', base_frame='base_footprint', odom_frame='odom',
+            goal_topic='/task/nav_grasp/goal', navigation_goal_topic='/goal_pose',
+            path_topic='/plan',
+            planner_diagnostics_topic='/plan/diagnostics',
+            controller_status_topic='/controller/dwa/status', odom_topic='/odom',
+            start_service='/task/nav_grasp/start', status_topic='/task/nav_grasp/status',
+            grasp_service='/arm/fixed_grasp', cancel_service='/arm/cancel_fixed_grasp',
+            position_tolerance=0.15, heading_tolerance=0.05, path_endpoint_tolerance=0.04,
+            stopped_linear_tolerance=0.01, stopped_angular_tolerance=0.02,
+            stop_hold_sec=0.5, goal_settle_sec=1.1, tf_max_age_sec=0.5,
+            odom_max_age_sec=0.25, input_timeout_sec=1.0, future_tolerance_sec=0.05,
+            planning_timeout_sec=10.0, navigation_timeout_sec=300.0,
+            grasp_timeout_sec=70.0, tick_period_sec=0.05)
+        self.p = {}
+        for name, default in defaults.items():
+            value = self.declare_parameter(
+                name, default, ParameterDescriptor(read_only=True)).value
+            if isinstance(default, float):
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError(f'{name} must be finite and positive')
+            elif not value.strip():
+                raise ValueError(f'{name} must not be empty')
+            self.p[name] = value
+        if self.resolve_topic_name(self.p['goal_topic']) == self.resolve_topic_name(
+                self.p['navigation_goal_topic']):
+            raise ValueError('Goal request and navigation output topics must differ')
+        self.state, self.detail = 'WAIT_GOAL', 'Waiting for a fresh navigation goal request'
+        self.accept_after_ros = self.get_clock().now().nanoseconds
+        self.latest_request_stamp = 0
+        self.task_id = None
+        self.goal = self.path = self.path_cache = self.diagnostic_cache = None
+        self.goal_stamp = None
+        self.planner_success = False
+        self.goal_received = self.navigation_started = 0.0
+        self.stop_since = None
+        self.odom = None
+        self.odom_received = 0.0
+        self.controller_code, self.controller_received = '', 0.0
+        self.trigger_count = 0
+        self.grasp_future = self.cancel_future = None
+        self.grasp_result = None
+        self.task_result = None
+        self.last_ros = None
+        self.last_status = None
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.status_pub = self.create_publisher(String, self.p['status_topic'], latched)
+        self.goal_pub = self.create_publisher(PoseStamped, self.p['navigation_goal_topic'], 10)
+        self.grasp_client = self.create_client(Trigger, self.p['grasp_service'])
+        self.cancel_client = self.create_client(Trigger, self.p['cancel_service'])
+        self.create_service(Trigger, self.p['start_service'], self.start)
+        self.create_subscription(PoseStamped, self.p['goal_topic'], self.on_goal, 10)
+        self.create_subscription(Path, self.p['path_topic'], self.on_path, 10)
+        self.create_subscription(DiagnosticArray, self.p['planner_diagnostics_topic'],
+                                 self.on_diagnostics, 10)
+        self.create_subscription(String, self.p['controller_status_topic'],
+                                 self.on_controller, latched)
+        self.create_subscription(Odometry, self.p['odom_topic'], self.on_odom,
+                                 qos_profile_sensor_data)
+        self.timer = self.create_timer(self.p['tick_period_sec'], self.tick,
+                                       clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.publish_status()
+
+    def publish_status(self):
+        data = json.dumps(dict(
+            task_id=self.task_id, state=self.state, detail=self.detail,
+            goal_stamp_ns=self.goal_stamp, trigger_count=self.trigger_count,
+            grasp_result=self.grasp_result,
+            task_result=self.task_result,
+            grasp_in_flight=self.grasp_future is not None), ensure_ascii=False)
+        if data != self.last_status:
+            self.status_pub.publish(String(data=data))
+            self.get_logger().info(data)
+            self.last_status = data
+
+    def set_state(self, state, detail):
+        self.state, self.detail = state, detail
+        self.publish_status()
+
+    def start(self, request, response):
+        del request
+        if self.state != 'WAIT_GOAL' or self.grasp_future is not None:
+            response.message = f'REJECTED: state={self.state}; previous grasp must finish first'
+            return response
+        response.success = True
+        response.message = 'Already waiting for a goal; manual start is no longer required'
+        return response
+
+    def begin_task(self):
+        """Reset round-local state without forgetting duplicate request stamps."""
+        self.task_id = str(uuid.uuid4())
+        self.goal = self.path = None
+        self.goal_stamp = None
+        self.planner_success = False
+        self.stop_since = None
+        self.trigger_count = 0
+        self.grasp_result = None
+        self.task_result = None
+
+    def on_goal(self, msg):
+        try:
+            value = stamp_ns(msg.header.stamp)
+            if value <= max(self.accept_after_ros, self.latest_request_stamp):
+                return
+            if (msg.header.stamp.sec < 0 or msg.header.stamp.nanosec >= 10**9 or
+                    value > self.get_clock().now().nanoseconds +
+                    int(self.p['future_tolerance_sec'] * 1e9)):
+                raise ValueError('Invalid or future goal timestamp')
+            if (msg.header.frame_id != self.p['planning_frame'] or
+                    not all(math.isfinite(v) for v in (
+                        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z))):
+                raise ValueError('Goal requires a finite position in the planning frame')
+            yaw_of(msg.pose.orientation)
+            # Each selector invocation repeats one timestamp. Also consume newer
+            # requests seen while busy: never queue them for a later round.
+            self.latest_request_stamp = value
+            if self.state != 'WAIT_GOAL' or self.grasp_future is not None:
+                self.get_logger().info('Ignoring goal request: current task is still active')
+                return
+            self.begin_task()
+            self.navigation_started = time.monotonic()
+            self.goal = deepcopy(msg)
+            self.goal_stamp = value
+            self.goal_received = time.monotonic()
+            self.path, self.planner_success, self.stop_since = None, False, None
+            self.controller_code, self.controller_received = '', 0.0
+            self.set_state('WAIT_PLAN', 'Waiting for this goal stamp to receive a successful path')
+            self.goal_pub.publish(msg)
+            if self.path_cache is not None:
+                self.accept_path(self.path_cache)
+            if self.diagnostic_cache is not None:
+                self.accept_diagnostic(self.diagnostic_cache)
+        except (ValueError, OverflowError) as error:
+            self.get_logger().warning(f'Rejected goal request: {error}')
+
+    def on_path(self, msg):
+        self.path_cache = msg
+        if self.goal is not None and self.state in (
+                'WAIT_PLAN', 'WAIT_ARRIVAL', 'WAIT_STOPPED', 'GRASPING'):
+            self.accept_path(msg)
+
+    def accept_path(self, msg):
+        stamp = stamp_ns(msg.header.stamp)
+        if not msg.poses:
+            if stamp >= self.goal_stamp:
+                self.fail('PATH_CLEARED: current navigation path was invalidated')
+            return
+        if stamp != self.goal_stamp:
+            return
+        try:
+            end = msg.poses[-1]
+            if msg.header.frame_id != self.p['planning_frame'] or end.header.frame_id != (
+                    self.p['planning_frame']):
+                raise ValueError('Wrong path frame')
+            if not all(math.isfinite(v) for v in (
+                    end.pose.position.x, end.pose.position.y, end.pose.position.z)):
+                raise ValueError('Nonfinite path endpoint')
+            target = self.goal.pose
+            if (math.hypot(end.pose.position.x - target.position.x,
+                           end.pose.position.y - target.position.y) >
+                    self.p['path_endpoint_tolerance'] or
+                    abs(angle_error(yaw_of(end.pose.orientation),
+                                    yaw_of(target.orientation))) > 1e-6):
+                raise ValueError('Path endpoint does not match the current goal')
+            self.path = msg
+        except (ValueError, OverflowError) as error:
+            self.fail(f'PATH_MISMATCH: {error}')
+
+    def on_diagnostics(self, msg):
+        for entry in msg.status:
+            if entry.name == 'planner':
+                self.diagnostic_cache = entry
+                if self.goal is not None and self.state in (
+                        'WAIT_PLAN', 'WAIT_ARRIVAL', 'WAIT_STOPPED', 'GRASPING'):
+                    self.accept_diagnostic(entry)
+
+    def accept_diagnostic(self, entry):
+        values = {item.key: item.value for item in entry.values}
+        if values.get('goal_stamp_ns') != str(self.goal_stamp):
+            return
+        if entry.message != 'SUCCESS':
+            self.fail(f'PLANNER_{entry.message}: {values.get("detail", "")}')
+        else:
+            self.planner_success = values.get('path_stamp_ns') == str(self.goal_stamp)
+
+    def on_controller(self, msg):
+        self.controller_code, self.controller_received = msg.data, time.monotonic()
+
+    def on_odom(self, msg):
+        self.odom, self.odom_received = msg, time.monotonic()
+
+    def fresh(self, stamp, limit):
+        age = (self.get_clock().now().nanoseconds - stamp_ns(stamp)) / 1e9
+        return (stamp.sec >= 0 and stamp.nanosec < 10**9 and stamp_ns(stamp) > 0 and
+                -self.p['future_tolerance_sec'] <= age <= limit)
+
+    def base_issue(self):
+        msg = self.odom
+        if msg is None or time.monotonic() - self.odom_received > self.p['input_timeout_sec']:
+            return 'ODOM_MISSING_OR_STALE'
+        if (msg.header.frame_id != self.p['odom_frame'] or
+                msg.child_frame_id != self.p['base_frame'] or
+                not self.fresh(msg.header.stamp, self.p['odom_max_age_sec'])):
+            return 'ODOM_FRAME_OR_STAMP_INVALID'
+        v = msg.twist.twist
+        values = (v.linear.x, v.linear.y, v.linear.z, v.angular.x, v.angular.y, v.angular.z)
+        if not all(math.isfinite(value) for value in values):
+            return 'ODOM_NONFINITE'
+        if (math.hypot(*values[:3]) > self.p['stopped_linear_tolerance'] or
+                math.hypot(*values[3:]) > self.p['stopped_angular_tolerance']):
+            return 'BASE_MOVING'
+        try:
+            transform = self.buffer.lookup_transform(
+                self.p['planning_frame'], self.p['base_frame'], Time())
+            if not self.fresh(transform.header.stamp, self.p['tf_max_age_sec']):
+                return 'TF_STALE_OR_FUTURE'
+            position = transform.transform.translation
+            if not all(math.isfinite(value) for value in (position.x, position.y, position.z)):
+                return 'TF_NONFINITE'
+            target = self.goal.pose
+            if math.hypot(position.x - target.position.x,
+                          position.y - target.position.y) > self.p['position_tolerance']:
+                return 'POSITION_NOT_REACHED'
+            if abs(angle_error(yaw_of(transform.transform.rotation),
+                               yaw_of(target.orientation))) > self.p['heading_tolerance']:
+                return 'HEADING_NOT_REACHED'
+        except (TransformException, ValueError) as error:
+            return f'TF_INVALID: {error}'
+        return None
+
+    def fail(self, reason):
+        if self.state == 'FAILED':
+            return
+        self.stop_since = None
+        self.task_result = 'FAILED'
+        self.set_state('FAILED', reason)
+        if self.grasp_future is not None and not self.grasp_future.done():
+            if self.cancel_client.service_is_ready():
+                try:
+                    self.cancel_future = self.cancel_client.call_async(Trigger.Request())
+                except Exception as error:
+                    self.get_logger().error(f'Grasp cancellation request failed: {error}')
+            else:
+                self.get_logger().error('Grasp cancellation service unavailable; stop unconfirmed')
+
+    def collect_result(self):
+        if self.grasp_future is None or not self.grasp_future.done():
+            return
+        try:
+            response = self.grasp_future.result()
+            success = response is not None and response.success
+            detail = response.message if response is not None else 'Empty service response'
+        except Exception as error:
+            success, detail = False, str(error)
+        self.grasp_future = None
+        if self.state != 'GRASPING':
+            self.grasp_result = 'IGNORED_SUCCESS' if success else 'FAILED'
+        elif success:
+            self.grasp_result = 'SUCCESS'
+            self.task_result = 'SUCCESS'
+            self.wait_for_goal('Fixed grasp completed successfully; waiting for the next goal')
+        else:
+            self.grasp_result = 'FAILED'
+            self.fail(f'GRASP_FAILED: {detail}')
+        self.publish_status()
+
+    def wait_for_goal(self, detail):
+        """Rearm only after a terminal result; stale queued goals cannot start a round."""
+        self.accept_after_ros = self.get_clock().now().nanoseconds
+        self.set_state('WAIT_GOAL', detail)
+
+    def tick(self):
+        try:
+            self.tick_checked()
+        except Exception as error:
+            if self.state not in ('WAIT_GOAL', 'FAILED'):
+                self.fail(f'INPUT_OR_SERVICE_ERROR: {error}')
+        self.publish_status()
+
+    def tick_checked(self):
+        wall = time.monotonic()
+        ros = self.get_clock().now().nanoseconds
+        if self.state not in ('WAIT_GOAL', 'FAILED'):
+            if ros <= 0 or (self.last_ros is not None and ros < self.last_ros):
+                self.fail('CLOCK_INVALID: time is absent or moved backwards')
+        self.last_ros = ros
+        if self.state == 'GRASPING':
+            issue = self.base_issue()
+            if issue:
+                self.fail(f'BASE_CONDITION_LOST: {issue}')
+            elif wall - self.grasp_started > self.p['grasp_timeout_sec']:
+                self.fail('GRASP_TIMEOUT: awaiting terminal result; no automatic retry')
+        self.collect_result()
+        if self.state == 'FAILED' and self.grasp_future is None:
+            self.wait_for_goal(f'Previous task FAILED: {self.detail}; waiting for a new goal')
+        if self.state not in ('WAIT_PLAN', 'WAIT_ARRIVAL', 'WAIT_STOPPED'):
+            return
+        if wall - self.navigation_started > self.p['navigation_timeout_sec']:
+            self.fail('NAVIGATION_TIMEOUT')
+            return
+        if self.path is None or not self.planner_success:
+            self.stop_since = None
+            if wall - self.goal_received > self.p['planning_timeout_sec']:
+                self.fail('PLANNING_TIMEOUT: no correlated successful path')
+            return
+        if self.state == 'WAIT_PLAN':
+            self.set_state('WAIT_ARRIVAL', 'Waiting for arrival, heading and stopped feedback')
+        issue = self.base_issue()
+        if (issue or self.controller_code != 'GOAL_REACHED' or
+                self.controller_received < self.goal_received or
+                wall - self.controller_received > self.p['input_timeout_sec'] or
+                wall - self.goal_received < self.p['goal_settle_sec']):
+            self.stop_since = None
+            self.set_state('WAIT_ARRIVAL', issue or 'Waiting for fresh settled GOAL_REACHED')
+            return
+        if self.stop_since is None:
+            self.stop_since = wall
+            self.set_state('WAIT_STOPPED', 'Confirming continuous stopped interval')
+        if wall - self.stop_since < self.p['stop_hold_sec']:
+            return
+        if not self.grasp_client.service_is_ready():
+            self.detail = 'Stopped; waiting for the fixed grasp service'
+            return
+        if self.trigger_count:
+            return
+        # Commit before sending: errors must never cause an automatic retry.
+        self.trigger_count = 1
+        self.grasp_started = wall
+        self.set_state('GRASPING', 'Waiting for fixed grasp SUCCESS/FAILED')
+        self.grasp_future = self.grasp_client.call_async(Trigger.Request())
+
+
+def main(args=None):
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    node = NavGraspTask()
+    shutdown_requested = False
+
+    def shutdown(signum, frame):
+        nonlocal shutdown_requested
+        shutdown_requested = True
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    try:
+        while rclpy.ok() and not shutdown_requested:
+            rclpy.spin_once(node, timeout_sec=0.1)
+    finally:
+        if node.grasp_future is not None:
+            node.fail('TASK_SHUTDOWN: cancellation requested')
+            if node.cancel_future is not None:
+                rclpy.spin_until_future_complete(node, node.cancel_future, timeout_sec=2.0)
+            if node.grasp_future is not None:
+                rclpy.spin_until_future_complete(node, node.grasp_future, timeout_sec=2.0)
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()

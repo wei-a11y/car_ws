@@ -1,7 +1,8 @@
-# 真实小车 + RViz 虚拟机械臂（阶段 1～5）
+# 真实小车 + RViz 虚拟机械臂
 
-此入口提供模型、Mock 关节控制、关节反馈、单关节测试和手动启动的固定动作测试。
-没有 task 联动，不依赖 Gazebo、MoveIt 规划或真实机械臂驱动。
+此入口提供模型、Mock 关节控制、关节反馈、单关节测试和固定抓取程序。
+task 联动通过独立抓取服务调用同一个已验证的固定抓取程序，不依赖 Gazebo、
+MoveIt 规划或真实机械臂驱动。
 硬件驱动、真实零位和反馈：**待机械臂到货后实车验证**。
 
 ## 已核对的模型与接口
@@ -23,7 +24,7 @@
 ```bash
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-colcon build --packages-select arm_control
+colcon build --packages-select arm_control task
 source install/setup.bash
 ros2 launch arm_control virtual_arm_navigation.launch.py
 ```
@@ -41,6 +42,9 @@ ros2 launch arm_control virtual_arm_navigation.launch.py \
 `/joint_state_publisher` 注入 `source_list` 和系统时间参数。
 现有 RSP 和 RViz 各启动一次；没有第二个 RSP、没有额外静态底盘 TF。
 所有组件使用 `use_sim_time=false`。保留真实 `map -> odom -> base_footprint` 定位链。
+组合入口还包含 `task/nav_grasp.launch.py`，同时启动一个 task 和一个抓取服务。
+task 启动即等待目标，不需要手动 start；完成定位后运行 `run targeta` 即可。
+该组合入口需要工作区已构建 task；不要再单独启动 task/grasp 服务。
 
 `virtual_arm.launch.py` 只启动 Mock 控制器，不启动 RSP/JSP/RViz；单独追加到
 已经运行、没有配置 source_list 的旧导航入口时，模型不会收到虚拟关节变化。
@@ -96,6 +100,9 @@ Mock 硬件只注册虚拟机械臂，不注册轮关节，不发布 `/cmd_vel` 
 
 ## 固定动作测试
 
+下面的 `fixed_grasp_test` 是保留的独立回归工具，启动即执行；task 联动请使用
+后面的等待触发服务，不要同时运行独立工具和联动服务。
+
 先启动现有虚拟机械臂入口，另一个终端加载环境后运行：
 
 ```bash
@@ -126,11 +133,35 @@ HOME/PRE_GRASP/FORWARD 的 x 约为 0.4496/0.5811/0.6531 m；这是末端链接�
 不等于实际夹持中心。关节插值不保证末端走直线。
 先观察各姿态和过渡路径，再调整 YAML；真实抓取和负载能力待硬件到货后验证。
 
+## task 触发接口
+
+`virtual_arm_navigation.launch.py` 已包含等待触发的抓取服务与单点 task 节点。
+goal_selector 把请求交给 task，由 task 去重后向原 `/goal_pose` 转发一次。
+到位停稳后执行固定抓取；结束后自动等待下一次新目标，保留本轮 SUCCESS/FAILED。
+完整任务步骤见 `task/README.md`。
+
+仅在自行启动导航和 Mock、没有运行组合入口时，才单独执行
+`ros2 launch task nav_grasp.launch.py`；该独立入口不启动导航、Mock、RSP 或 RViz。
+
+`/arm/fixed_grasp` 为 `std_srvs/Trigger`：每次请求调用已验证的
+`fixed_grasp_test`，完整六步退出码为 0 才返回 `success=true`。
+YAML、轨迹执行及失败处理没有复制重写。执行中重复请求返回 BUSY，不排队。
+本服务使用多线程执行器，因此长抓取请求不会阻塞忙碌拒绝或取消请求。
+
+`/arm/cancel_fixed_grasp` 同为 Trigger：请求中断当前程序，由它执行原有的
+控制器目标取消。取消服务响应只表示请求已发出；原抓取服务的终态响应才表示
+本轮已结束。强制杀进程或程序报告停止未确认时，服务锁定为 STOP_UNCONFIRMED，
+拒绝新动作；需核对虚拟控制器后重新启动服务。任务不会把这一情况当作成功。
+
+接口参数在 `config/fixed_grasp_server.yaml`；默认整个调用期限 60 秒，
+停止宽限 5 秒。修改抓取时长时，应同时检查 task 的等待期限。
+task 联动不应手动另起第二个 `fixed_grasp_server`。
+
 ## 回归验证
 
 ```bash
 colcon test --packages-select arm_control \
-  --ctest-args -R 'test_virtual_description|test_virtual_arm|test_fixed_grasp'
+  --ctest-args -R 'test_virtual_description|test_virtual_arm|test_fixed_grasp|test_grasp_server'
 colcon test-result --test-result-base build/arm_control --verbose
 ```
 

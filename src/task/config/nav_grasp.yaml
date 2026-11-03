@@ -1,0 +1,35 @@
+nav_grasp_task:
+  ros__parameters:
+    use_sim_time: false
+    planning_frame: map
+    base_frame: base_footprint
+    odom_frame: odom
+    goal_topic: /task/nav_grasp/goal
+    navigation_goal_topic: /goal_pose
+    path_topic: /plan
+    planner_diagnostics_topic: /plan/diagnostics
+    controller_status_topic: /controller/dwa/status
+    odom_topic: /odom
+    start_service: /task/nav_grasp/start
+    status_topic: /task/nav_grasp/status
+    grasp_service: /arm/fixed_grasp
+    cancel_service: /arm/cancel_fixed_grasp
+    # Matches the deployed DWA distance acceptance; heading is additionally checked here.
+    position_tolerance: 0.15
+    heading_tolerance: 0.05
+    # Current 0.05 m grid may shift the path endpoint by up to 0.0354 m.
+    path_endpoint_tolerance: 0.04
+    stopped_linear_tolerance: 0.01
+    stopped_angular_tolerance: 0.02
+    stop_hold_sec: 0.5
+    # Minimum settling time before stopped/arrival confirmation.
+    goal_settle_sec: 1.1
+    tf_max_age_sec: 0.5
+    odom_max_age_sec: 0.25
+    input_timeout_sec: 1.0
+    future_tolerance_sec: 0.05
+    planning_timeout_sec: 10.0
+    navigation_timeout_sec: 300.0
+    # Longer than the grasp server's 60 s deadline including its stop grace.
+    grasp_timeout_sec: 70.0
+    tick_period_sec: 0.05

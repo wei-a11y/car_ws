@@ -18,6 +18,7 @@ install(PROGRAMS
   scripts/recovery_task_node
   scripts/recovery_scenario
   scripts/goal_selector
+  scripts/nav_grasp_task
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 install(FILES README.md OBSTACLE_RECOVERY.md DESTINATION share/${PROJECT_NAME})
@@ -37,10 +38,10 @@ if(BUILD_TESTING)
       "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs" "ROS_LOCALHOST_ONLY=1"
       "PYTHONDONTWRITEBYTECODE=1"
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_goal_selector test/test_goal_selector.py TIMEOUT 60
-    ENV "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}"
-      "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs" "ROS_LOCALHOST_ONLY=1"
-      "PYTHONDONTWRITEBYTECODE=1")
+  ament_add_pytest_test(test_nav_grasp test/test_nav_grasp.py TIMEOUT 120
+    ENV "PYTHONDONTWRITEBYTECODE=1" "ROS_LOCALHOST_ONLY=1"
+      "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
+    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   foreach(recovery_test recovery_core gazebo_backend recovery_launch recovery_node)
     ament_add_pytest_test(test_task_${recovery_test} test/test_${recovery_test}.py
       TIMEOUT 150

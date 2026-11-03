@@ -1,5 +1,96 @@
 # 基础取送货任务
 
+## DWA 导航后触发固定抓取（单点联动）
+
+`nav_grasp_task` 使用现有 DWA、planner、TF 和 odom，复用原固定抓取服务。
+旧取送货状态机和恢复模式保持原样。本入口每轮只完成一个导航目标及固定抓取，
+不自动发送送货或回程目标，不使用 MoveIt。
+
+在 car_ws 根目录构建并加载环境：
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+colcon build --packages-select arm_control task
+source install/setup.bash
+```
+
+真实底盘、雷达仍按原方式启动。组合入口现在同时启动导航、虚拟机械臂、task
+和抓取服务；如果 virtual 指向这个入口，无需更改快捷命令：
+
+```bash
+ros2 launch arm_control virtual_arm_navigation.launch.py
+```
+
+启动时不会自动移动。完成定位后，直接运行原来的 run targeta（对应下面的
+命令），不需要手动 start，也不要单独再启动 task 或 fixed_grasp_test：
+
+```bash
+ros2 run task goal_selector --ros-args -p target:=A
+ros2 topic echo /task/nav_grasp/status
+```
+
+目标链为：
+
+```text
+goal_selector -> /task/nav_grasp/goal -> task 去重 -> /goal_pose -> 原 A* / DWA
+到位 + 朝向正确 + 连续停稳 -> /arm/fixed_grasp -> 原 fixed_grasp_test
+```
+
+goal_selector 仍读取原 waypoints.yaml 的 x/y/yaw。一次启动的三次发布共用同一个
+非零时间戳，表示同一次请求。task 接受后生成 task_id，并向 /goal_pose 原样转发
+一次。本轮期间收到同一时间戳的重发或新时间戳的其他请求，均忽略、不转发、不排队，
+不会重置导航或再次抓取。结束后再次运行 goal_selector，新时间戳可开启下一轮，
+即使坐标相同也可以。上一轮延迟重发、完成前生成的目标不会开启新任务。
+
+状态流为：
+
+```text
+WAIT_GOAL --新目标--> WAIT_PLAN -> WAIT_ARRIVAL -> WAIT_STOPPED -> GRASPING
+  -> task_result=SUCCESS -> WAIT_GOAL
+任一失败 -> FAILED -> 等待原抓取终态（若在执行） -> WAIT_GOAL
+```
+
+WAIT_GOAL 表示可接下一轮，不代表上一轮成功。/task/nav_grasp/status 为可靠、
+持久的 String JSON，含 task_id、state、detail、goal_stamp_ns、trigger_count、
+grasp_result、task_result、grasp_in_flight。task_result 保留上一轮 SUCCESS/FAILED，
+直到接受下一轮目标才清空。失败任务不自动重试，迟到的成功不会覆盖失败。
+
+触发条件沿用原来检查：当前 goal 时间戳对应的 /plan 和 planner SUCCESS，
+新鲜 DWA GOAL_REACHED、map/base TF 的位置与朝向匹配、新鲜 /odom 的全部线/角速度
+低于阈值并持续停稳。默认连续停稳 0.5 秒，接受目标后至少等待 1.1 秒；位置容差
+0.15 m、朝向容差 0.05 rad。参数在 config/nav_grasp.yaml。这些是部署配置，
+不代表实机定位或抓取精度保证。DWA 仍不自动做终点 yaw 对齐；若提示
+HEADING_NOT_REACHED，task 继续等待，不旋转底盘或放宽检查。
+
+抓取期间继续检查 TF/odom。移动、数据失效或超时会使任务失败并请求取消。
+取消响应只代表请求发出；原抓取终态到达前不接受下一轮。若原服务失联，保留
+in-flight 状态，不自动续跑。原固定抓取程序和动作 YAML 没有复制或重写。
+
+/task/nav_grasp/start 仅保留兼容查询：空闲时回复已等待目标，忙碌时拒绝；
+不会清空去重记录或开始新任务，正常使用不需要调用。
+
+直接用 RViz 原工具发布 /goal_pose 仍是纯导航，不经 task；需要导航抓取时，
+把目标发至 /task/nav_grasp/goal。纯导航的旧 goal_selector 用法可显式设置
+-p goal_topic:=/goal_pose，但该模式不具备 task 去重和自动抓取。
+本节点不发布 /cmd_vel_raw 或 /cmd_vel，不改变底盘控制算法。
+
+可指定源码抓取配置或 task 参数：
+
+```bash
+ros2 launch arm_control virtual_arm_navigation.launch.py \
+  grasp_config:="$PWD/src/arm_control/config/fixed_grasp.yaml" \
+  params_file:="$PWD/src/task/config/nav_grasp.yaml"
+colcon test --packages-select arm_control task \
+  --ctest-args -R 'test_grasp_server|test_fixed_grasp|test_nav_grasp'
+colcon test-result --test-result-base build --verbose
+```
+
+若已自行启动导航和 Mock，也可单独使用 ros2 launch task nav_grasp.launch.py，
+但不能与已包含该入口的组合 virtual 同时启动。不要同时运行旧 task.launch.py。
+联动测试在隔离 ROS 域执行，覆盖 goal_selector 请求、task、原抓取服务和真实 Mock
+控制器；导航 TF/odom/到位输入由测试节点提供，不启动真实底盘，不代替现场验收。
+
 本阶段实现：每轮锁定 YAML 点位 → 取货点到点对齐停稳 → 模拟取货 3 秒 → 按到取货点的直线距离一次排序送货点 → 每点对齐停稳、模拟放货 3 秒 → 返回 home 对齐 → 等待下一次 start。无真实机械臂动作，无自动重试、跳站或断点恢复。
 
 新增内容主要在 task；plan 最小增加末点目标朝向和关联诊断；controller 增加最终转向、到达反馈、禁止运动接口及诊断。Safety Gate、URDF、原导航 launch 未修改。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish one of the configured A/B/C navigation goals to /goal_pose."""
+"""Submit a configured A/B/C goal to task, preserving one stamp across retries."""
 
 import math
 import time
@@ -24,10 +24,14 @@ class GoalSelector(Node):
         self.declare_parameter('publish_interval', 0.5)
         self.declare_parameter('subscriber_wait_timeout', 10.0)
         self.declare_parameter('planner_node', '/planner')
+        self.declare_parameter('goal_topic', '/task/nav_grasp/goal')
+        self.declare_parameter('task_node', '/nav_grasp_task')
 
         self.target = str(self.get_parameter('target').value).strip().upper()
         self.frame_id = str(self.get_parameter('frame_id').value).strip()
         self.planner_node = str(self.get_parameter('planner_node').value).strip()
+        self.goal_topic = str(self.get_parameter('goal_topic').value).strip()
+        self.task_node = str(self.get_parameter('task_node').value).strip()
         self.repeat_count = int(self.get_parameter('repeat_count').value)
         self.publish_interval = float(self.get_parameter('publish_interval').value)
         self.subscriber_wait_timeout = float(
@@ -38,6 +42,8 @@ class GoalSelector(Node):
             raise ValueError('frame_id 不能为空')
         if not self.planner_node.startswith('/') or self.planner_node == '/':
             raise ValueError('planner_node 必须是完整节点名，例如 /planner')
+        if not self.goal_topic or not self.task_node.startswith('/') or self.task_node == '/':
+            raise ValueError('goal_topic 不能为空，task_node 必须是完整节点名')
         if self.repeat_count < 1:
             raise ValueError('repeat_count 必须至少为 1')
         if not math.isfinite(self.publish_interval) or self.publish_interval <= 0.0:
@@ -86,7 +92,8 @@ class GoalSelector(Node):
         self.x = values['x']
         self.y = values['y']
         self.yaw = values['yaw']
-        self.publisher = self.create_publisher(PoseStamped, '/goal_pose', 10)
+        self.publisher = self.create_publisher(PoseStamped, self.goal_topic, 10)
+        self.request_stamp = None
         self.start_time = time.monotonic()
         self.sent_count = 0
         self.done = False
@@ -98,7 +105,7 @@ class GoalSelector(Node):
         self.get_logger().info(
             f'已选择目标 {self.target}: frame={self.frame_id}, '
             f'x={self.x:.3f}, y={self.y:.3f}, yaw={self.yaw:.3f} rad。'
-            f'等待 {self.planner_node} 订阅 {self.publisher.topic_name}……'
+            f'等待导航和目标接收节点就绪，目标接口 {self.publisher.topic_name}……'
         )
 
     def _tick(self):
@@ -108,15 +115,23 @@ class GoalSelector(Node):
         planner_connected = any(
             f'{info.node_namespace.rstrip("/")}/{info.node_name}' == self.planner_node
             and info.topic_type == 'geometry_msgs/msg/PoseStamped'
+            for info in self.get_subscriptions_info_by_topic('/goal_pose')
+        )
+        receiver = (self.planner_node if self.publisher.topic_name == '/goal_pose'
+                    else self.task_node)
+        receiver_connected = any(
+            f'{info.node_namespace.rstrip("/")}/{info.node_name}' == receiver
+            and info.topic_type == 'geometry_msgs/msg/PoseStamped'
             for info in self.get_subscriptions_info_by_topic(self.publisher.topic_name)
         )
-        if (not planner_connected or self.publisher.get_subscription_count() == 0 or
+        if (not planner_connected or not receiver_connected or
+                self.publisher.get_subscription_count() == 0 or
                 self.get_clock().now().nanoseconds <= 0):
             elapsed = time.monotonic() - self.start_time
             if elapsed >= self.subscriber_wait_timeout:
                 self.get_logger().error(
-                    f'等待 planner {self.planner_node} 订阅 {self.publisher.topic_name} '
-                    '或有效 ROS 时钟超时。请检查导航和 use_sim_time。'
+                    f'等待 planner {self.planner_node}、目标接收节点 {receiver} '
+                    '或有效 ROS 时钟超时。请检查 virtual/task 和 use_sim_time。'
                 )
                 self.failed = True
                 self.done = True
@@ -124,7 +139,9 @@ class GoalSelector(Node):
             return
 
         msg = PoseStamped()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        if self.request_stamp is None:
+            self.request_stamp = self.get_clock().now().to_msg()
+        msg.header.stamp = self.request_stamp
         msg.header.frame_id = self.frame_id
         msg.pose.position.x = self.x
         msg.pose.position.y = self.y

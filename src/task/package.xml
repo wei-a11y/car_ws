@@ -38,6 +38,7 @@
   <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>rosgraph_msgs</test_depend>
   <exec_depend>controller</exec_depend>
+  <exec_depend>arm_control</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>
