@@ -133,6 +133,75 @@ HOME/PRE_GRASP/FORWARD 的 x 约为 0.4496/0.5811/0.6531 m；这是末端链接�
 不等于实际夹持中心。关节插值不保证末端走直线。
 先观察各姿态和过渡路径，再调整 YAML；真实抓取和负载能力待硬件到货后验证。
 
+## 独立 OPEN_DOOR Mock 测试
+
+此测试使用现有 Mock 的 arm_controller 和 gripper_controller，不加载导航、
+task、MoveIt 或真实底盘驱动，也不调用 fixed_grasp。两个终端使用同一个独立
+ROS 域（下面以 77 为例），与正在运行的导航/抓取域分开。
+
+在 car_ws 根目录编译：
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+colcon build --packages-select arm_control
+source install/setup.bash
+```
+
+终端 1，启动静止模型、单个 RSP/JSP、原 Mock 控制器和 RViz：
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/xinxinzi/cars_ws/car_ws/install/setup.bash
+export ROS_DOMAIN_ID=77
+export ROS_LOCALHOST_ONLY=1
+ros2 launch arm_control open_door_mock.launch.py
+```
+
+终端 2，执行一次完整流程，结束后节点退出：
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/xinxinzi/cars_ws/car_ws/install/setup.bash
+export ROS_DOMAIN_ID=77
+export ROS_LOCALHOST_ONLY=1
+ros2 run arm_control open_door_test
+```
+
+流程为 HOME → OPEN → PRE_DOOR → REACH_RING → CLOSE → PULL_DOOR → OPEN → RETRACT。
+每步收到 Action SUCCEEDED 且控制器 error_code=SUCCESSFUL 才继续，不按固定 sleep
+判断完成。拒绝、失败、超时或 Ctrl+C 时停止后续步骤，并请求取消尚未结束的目标。
+成功日志为 OPEN_DOOR SUCCESS，退出码为 0；运行失败为 1，配置错误为 2。
+
+所有姿态、夹爪值、顺序和等待时间均在独立的 config/open_door.yaml。
+机械臂关节顺序为 arm_1_joint～arm_5_joint（rad），夹爪为 clamp_left_joint、
+clamp_right_joint（m，负值打开）。默认臂姿态：
+
+| 姿态 | 五个关节角（rad） | 时长 |
+| -- | -- | -- |
+| HOME / RETRACT | [0.0, 0.3, -0.6, 0.3, 0.0] | 3 s |
+| PRE_DOOR | [0.0, 1.5, -1.5, 0.0, 0.0] | 3 s |
+| REACH_RING | [0.0, 2.2, -2.2, 0.0, 0.0] | 3 s |
+| PULL_DOOR | [0.0, 1.3, -1.5, 0.2, 0.0] | 3 s |
+
+OPEN=[-0.025,-0.025]、CLOSE=[0,0]，各 1 s；总轨迹时长约 18 s，结束时夹爪打开。
+配置在任何控制命令之前完整校验，包括最后的 RETRACT、全部关节位置限位和时长。
+这些姿态仅演示伸出、闭合、回拉、松开的关节运动，不含真实门环坐标、碰撞检查、
+接触力或门的运动模型；不代表真实开门成功。滑台保持原初始状态，不发送滑台命令。
+
+修改独立配置后，可直接指定源码 YAML，无需改变 fixed_grasp.yaml：
+
+```bash
+ros2 run arm_control open_door_test --config "$PWD/src/arm_control/config/open_door.yaml"
+colcon test --packages-select arm_control \
+  --ctest-args -R 'test_open_door|test_fixed_grasp|test_grasp_server' --output-on-failure
+colcon test-result --test-result-base build/arm_control --verbose
+```
+
+无图形环境测试可运行 open_door_mock.launch.py rviz:=false。该入口仅准备显示和
+控制器，不自动执行动作。不要在同一个 ROS 域同时运行第二套 Mock/RSP/JSP，
+也不要并发向这组控制器发送 fixed_grasp 和 OPEN_DOOR。
+
 ## task 触发接口
 
 `virtual_arm_navigation.launch.py` 已包含等待触发的抓取服务与单点 task 节点。

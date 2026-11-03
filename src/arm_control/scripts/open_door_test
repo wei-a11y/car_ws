@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# Copyright 2026 car_ws contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Run an independent eight-step OPEN_DOOR demonstration on virtual controllers."""
+import argparse
+import math
+from pathlib import Path
+import signal
+import time
+
+from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_share_directory
+from control_msgs.action import FollowJointTrajectory
+from controller_manager_msgs.srv import ListControllers
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
+from trajectory_msgs.msg import JointTrajectoryPoint
+import yaml
+
+from arm_control.description import ARM_JOINTS, GRIPPER_JOINTS, joint_bounds
+
+
+SEQUENCE = ('HOME', 'OPEN', 'PRE_DOOR', 'REACH_RING', 'CLOSE', 'PULL_DOOR', 'OPEN', 'RETRACT')
+TIMING_FIELDS = ('controller_wait_sec', 'response_timeout_sec',
+                 'execution_timeout_margin_sec', 'cancel_timeout_sec', 'poll_period_sec')
+
+
+def positive(value, field):
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+            not math.isfinite(value) or value <= 0):
+        raise ValueError(f'{field} must be finite and positive')
+    return float(value)
+
+
+def load_steps(filename, bounds):
+    """Validate the complete independent YAML before sending any arm command."""
+    data = yaml.safe_load(Path(filename).read_text(encoding='utf-8'))
+    if not isinstance(data, dict) or data.get('sequence') != list(SEQUENCE):
+        raise ValueError('OPEN_DOOR requires HOME/OPEN/PRE_DOOR/REACH_RING/CLOSE/PULL_DOOR/'
+                         'OPEN/RETRACT in that order')
+    execution = data.get('execution')
+    if not isinstance(execution, dict):
+        raise ValueError('Missing execution timing settings')
+    timing = {name: positive(execution.get(name), f'execution.{name}') for name in TIMING_FIELDS}
+    steps = []
+    for name in SEQUENCE:
+        gripper = name in ('OPEN', 'CLOSE')
+        group = GRIPPER_JOINTS if gripper else ARM_JOINTS
+        section = data.get('gripper' if gripper else 'poses')
+        entry = section.get(name) if isinstance(section, dict) else None
+        if not isinstance(entry, dict):
+            raise ValueError(f'Missing step {name}')
+        values = entry.get('positions')
+        if not isinstance(values, list) or len(values) != len(group):
+            raise ValueError(f'{name}.positions requires {len(group)} joint values')
+        for joint, value in zip(group, values):
+            lower, upper = bounds[joint]
+            if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                    not math.isfinite(value) or not lower <= value <= upper):
+                raise ValueError(f'{name}: {joint} must be within [{lower}, {upper}]')
+        duration = positive(entry.get('duration_sec'), f'{name}.duration_sec')
+        if not 0.1 <= duration <= 30.0:
+            raise ValueError(f'{name}.duration_sec must be between 0.1 and 30 seconds')
+        steps.append((name, 'gripper_controller' if gripper else 'arm_controller',
+                      group, [float(value) for value in values], duration))
+    return steps, timing
+
+
+class OpenDoorTest(Node):
+    """Send one trajectory at a time and stop at the first unsuccessful result."""
+
+    def __init__(self, timing):
+        super().__init__('open_door_test')
+        self.timing = timing
+        self.trajectory_clients = {name: ActionClient(
+            self, FollowJointTrajectory, f'/virtual_arm/{name}/follow_joint_trajectory')
+            for name in ('arm_controller', 'gripper_controller')}
+        self.listing = self.create_client(
+            ListControllers, '/virtual_arm/controller_manager/list_controllers')
+        self.pending_goal = self.goal_handle = self.result_future = None
+
+    def wait(self, future, timeout):
+        rclpy.spin_until_future_complete(self, future, timeout_sec=timeout)
+        if not future.done():
+            raise RuntimeError('Virtual controller response/execution timed out')
+        return future.result()
+
+    def ready(self):
+        timeout = self.timing['controller_wait_sec']
+        if not self.listing.wait_for_service(timeout_sec=timeout):
+            raise RuntimeError('Virtual controller manager is unavailable')
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            response = self.wait(self.listing.call_async(ListControllers.Request()),
+                                 self.timing['response_timeout_sec'])
+            active = {c.name for c in response.controller if c.state == 'active'}
+            if set(self.trajectory_clients).issubset(active):
+                break
+            rclpy.spin_once(self, timeout_sec=self.timing['poll_period_sec'])
+        else:
+            raise RuntimeError('Virtual arm/gripper controllers did not become active')
+        for name, client in self.trajectory_clients.items():
+            if not client.wait_for_server(timeout_sec=timeout):
+                raise RuntimeError(f'Virtual {name} trajectory action is unavailable')
+
+    def run(self, steps):
+        self.ready()
+        for index, (name, controller, joints, positions, duration) in enumerate(steps, 1):
+            self.get_logger().info(f'[{index}/{len(steps)}] START {name}: {positions}')
+            goal = FollowJointTrajectory.Goal()
+            goal.trajectory.joint_names = list(joints)
+            point = JointTrajectoryPoint(positions=positions)
+            point.time_from_start.sec, point.time_from_start.nanosec = divmod(
+                int(duration * 1e9), 10**9)
+            goal.trajectory.points = [point]
+            self.goal_handle = self.result_future = None
+            self.pending_goal = self.trajectory_clients[controller].send_goal_async(goal)
+            self.goal_handle = self.wait(self.pending_goal, self.timing['response_timeout_sec'])
+            if not self.goal_handle.accepted:
+                raise RuntimeError(f'{name}: controller rejected the goal')
+            self.result_future = self.goal_handle.get_result_async()
+            outcome = self.wait(self.result_future,
+                                duration + self.timing['execution_timeout_margin_sec'])
+            if (outcome.status != GoalStatus.STATUS_SUCCEEDED or
+                    outcome.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL):
+                raise RuntimeError(
+                    f'{name}: action status={outcome.status}, '
+                    f'error={outcome.result.error_code}: {outcome.result.error_string}')
+            self.get_logger().info(f'[{index}/{len(steps)}] DONE {name}')
+            self.pending_goal = self.goal_handle = self.result_future = None
+        self.get_logger().info('OPEN_DOOR SUCCESS: all eight Mock steps completed; gripper open')
+
+    def stop(self):
+        """Cancel an outstanding trajectory without executing any later steps."""
+        try:
+            if self.goal_handle is None and self.pending_goal is not None:
+                self.goal_handle = self.wait(self.pending_goal,
+                                             self.timing['response_timeout_sec'])
+            if self.goal_handle is not None and self.goal_handle.accepted:
+                if self.result_future is None:
+                    self.result_future = self.goal_handle.get_result_async()
+                if not self.result_future.done():
+                    self.wait(self.goal_handle.cancel_goal_async(),
+                              self.timing['cancel_timeout_sec'])
+                    self.wait(self.result_future, self.timing['cancel_timeout_sec'])
+        except Exception as error:
+            self.get_logger().error(f'Virtual execution stop unconfirmed: {error}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    share = Path(get_package_share_directory('arm_control'))
+    parser.add_argument('--config', default=str(share / 'config/open_door.yaml'))
+    args = parser.parse_args()
+    try:
+        urdf = Path(get_package_share_directory('car_description')) / 'urdf/car_urdf.urdf'
+        steps, timing = load_steps(args.config, joint_bounds(urdf))
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        parser.error(str(error))
+
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+    node = OpenDoorTest(timing)
+    code = 1
+    try:
+        node.run(steps)
+        code = 0
+    except (Exception, KeyboardInterrupt) as error:
+        node.get_logger().error(f'OPEN_DOOR FAILED: {error or "interrupted"}')
+        node.stop()
+    finally:
+        for client in node.trajectory_clients.values():
+            client.destroy()
+        node.destroy_node()
+        rclpy.shutdown()
+    return code
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+# Copyright 2026 car_ws contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Expose the verified one-shot OPEN_DOOR Mock sequence as a serialized Trigger service."""
+import math
+from pathlib import Path
+import signal
+import subprocess
+import threading
+import time
+
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
+import rclpy
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
+from std_srvs.srv import Trigger
+
+
+class OpenDoorServer(Node):
+    """Reuse the existing executable; success means its complete sequence exited zero."""
+
+    def __init__(self):
+        super().__init__('open_door_server')
+        share = Path(get_package_share_directory('arm_control'))
+        self.config_file = self.declare_parameter(
+            'config_file', str(share / 'config/open_door.yaml')).value
+        self.execution_timeout = self.declare_parameter('execution_timeout_sec', 60.0).value
+        self.stop_timeout = self.declare_parameter('stop_timeout_sec', 5.0).value
+        if any(not math.isfinite(v) or v <= 0 for v in (
+                self.execution_timeout, self.stop_timeout)):
+            raise ValueError('OPEN_DOOR service timeouts must be finite and positive')
+        self.executable = (Path(get_package_prefix('arm_control')) /
+                           'lib/arm_control/open_door_test')
+        self.guard = threading.Lock()
+        self.busy = False
+        self.blocked = False
+        self.cancel_requested = False
+        self.child = None
+        self.callbacks = ReentrantCallbackGroup()
+        self.create_service(Trigger, '/arm/open_door', self.grasp,
+                            callback_group=self.callbacks)
+        self.create_service(Trigger, '/arm/cancel_open_door', self.cancel,
+                            callback_group=self.callbacks)
+        self.get_logger().info('IDLE: waiting for /arm/open_door; no startup motion')
+
+    def request_cancel(self):
+        with self.guard:
+            if not self.busy:
+                return False
+            self.cancel_requested = True
+            if self.child is not None and self.child.poll() is None:
+                try:
+                    self.child.send_signal(signal.SIGINT)
+                except ProcessLookupError:
+                    pass
+            return True
+
+    def cancel(self, request, response):
+        del request
+        response.success = self.request_cancel()
+        response.message = ('Cancellation requested; await the grasp result for confirmation'
+                            if response.success else 'No active OPEN_DOOR')
+        return response
+
+    def force_stop(self):
+        with self.guard:
+            self.blocked = True
+            if self.child is not None and self.child.poll() is None:
+                self.child.kill()
+
+    def grasp(self, request, response):
+        del request
+        with self.guard:
+            if self.busy or self.blocked:
+                response.message = ('STOP_UNCONFIRMED: restart after checking controllers'
+                                    if self.blocked else 'BUSY: OPEN_DOOR already running')
+                return response
+            self.busy = True
+            self.cancel_requested = False
+        output = ''
+        try:
+            self.get_logger().info('RUNNING: invoking the existing open_door_test')
+            process = subprocess.Popen(
+                [str(self.executable), '--config', self.config_file],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, start_new_session=True)
+            with self.guard:
+                self.child = process
+                cancel_pending = self.cancel_requested
+            if cancel_pending:
+                self.request_cancel()
+            timed_out = False
+            try:
+                output, _ = process.communicate(timeout=self.execution_timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                self.request_cancel()
+                try:
+                    output, _ = process.communicate(timeout=self.stop_timeout)
+                except subprocess.TimeoutExpired:
+                    self.force_stop()
+                    output, _ = process.communicate()
+            # The one-shot program explicitly reports a cancellation it could not confirm.
+            if 'stop unconfirmed' in output.lower():
+                with self.guard:
+                    self.blocked = True
+            with self.guard:
+                cancelled, blocked = self.cancel_requested, self.blocked
+            response.success = process.returncode == 0 and not cancelled and not blocked
+            if response.success:
+                response.message = 'SUCCESS: HOME/OPEN/PRE_DOOR/REACH_RING/CLOSE/PULL_DOOR/OPEN/RETRACT completed'
+            else:
+                reason = ('STOP_UNCONFIRMED' if blocked else
+                          'TIMEOUT' if timed_out else 'CANCELLED' if cancelled else 'FAILED')
+                tail = output.strip().splitlines()[-1] if output.strip() else 'No child output'
+                response.message = f'{reason}: exit={process.returncode}; {tail[-1000:]}'
+            if output.strip():
+                self.get_logger().info(output.strip())
+            self.get_logger().info(response.message)
+        except Exception as error:
+            self.request_cancel()
+            with self.guard:
+                process = self.child
+            if process is not None and process.poll() is None:
+                try:
+                    process.communicate(timeout=self.stop_timeout)
+                except subprocess.TimeoutExpired:
+                    self.force_stop()
+                    process.communicate()
+            response.success = False
+            response.message = f'FAILED: {type(error).__name__}: {error}'
+            self.get_logger().error(response.message)
+        finally:
+            with self.guard:
+                self.child = None
+                self.busy = False
+        return response
+
+
+def main():
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node = OpenDoorServer()
+    executor = MultiThreadedExecutor(num_threads=3)
+    executor.add_node(node)
+    shutdown_requested = False
+
+    def shutdown(signum, frame):
+        nonlocal shutdown_requested
+        shutdown_requested = True
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    try:
+        while rclpy.ok() and not shutdown_requested:
+            executor.spin_once(timeout_sec=0.1)
+    finally:
+        node.request_cancel()
+        deadline = time.monotonic() + node.stop_timeout
+        while node.busy and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=0.05)
+        if node.busy:
+            node.force_stop()
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

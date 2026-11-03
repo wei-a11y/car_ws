@@ -1,0 +1,34 @@
+# OPEN_DOOR Mock/RViz demonstration only. No door contact or real hardware model.
+# Arm order: arm_1_joint ... arm_5_joint (rad).
+# Gripper order: clamp_left_joint, clamp_right_joint (m; negative opens).
+# The existing virtual slide stays at its initial position; no slide command.
+sequence: [HOME, OPEN, PRE_DOOR, REACH_RING, CLOSE, PULL_DOOR, OPEN, RETRACT]
+execution:
+  controller_wait_sec: 10.0
+  response_timeout_sec: 5.0
+  execution_timeout_margin_sec: 5.0
+  cancel_timeout_sec: 2.0
+  poll_period_sec: 0.05
+poses:
+  HOME:
+    positions: [0.0, 0.3, -0.6, 0.3, 0.0]
+    duration_sec: 3.0
+  PRE_DOOR:
+    positions: [0.0, 1.5, -1.5, 0.0, 0.0]
+    duration_sec: 3.0
+  REACH_RING:
+    positions: [0.0, 2.2, -2.2, 0.0, 0.0]
+    duration_sec: 3.0
+  PULL_DOOR:
+    positions: [0.0, 1.3, -1.5, 0.2, 0.0]
+    duration_sec: 3.0
+  RETRACT:
+    positions: [0.0, 0.3, -0.6, 0.3, 0.0]
+    duration_sec: 3.0
+gripper:
+  OPEN:
+    positions: [-0.025, -0.025]
+    duration_sec: 1.0
+  CLOSE:
+    positions: [0.0, 0.0]
+    duration_sec: 1.0
