@@ -1,5 +1,105 @@
 # 基础取送货任务
 
+## 当前默认：到 A 后最终 yaw 对准，再执行 OPEN_DOOR
+
+组合入口默认 arm_task:=open_door，复用现有 OPEN_DOOR Mock 八步程序和独立动作
+YAML。只用 map/base_footprint TF 和 odom 做最终朝向闭环，不做视觉、柜门识别、
+雷达精对准或 MoveIt。A 点继续读取 config/waypoints.yaml，不在控制代码复制坐标。
+
+真实底盘/雷达按原方式启动，所有终端使用与底盘相同的 ROS_DOMAIN_ID 和通信设置，
+不要沿用独立 Mock 测试域 77。结束旧导航 launch 后，用这个组合入口替换它，
+不要并行运行第二套导航或单独追加 nav_open_door.launch.py 到未重映射的旧导航。
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/xinxinzi/cars_ws/car_ws/install/setup.bash
+colcon build --packages-select arm_control task
+source /home/xinxinzi/cars_ws/car_ws/install/setup.bash
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_task:=open_door controller_type:=dwa
+```
+
+完成原有 RViz 初始定位，另一终端加载相同环境后直接发 A（不需要 start）：
+
+```bash
+ros2 run task goal_selector --ros-args -p target:=A
+ros2 topic echo /task/open_door/status
+```
+
+如果 virtual/run targeta 快捷命令对应这些 ROS 入口，可继续使用。
+OPEN_DOOR 模式的目标必须经过 goal_selector 或 /task/nav_grasp/goal；直接使用
+RViz 原 /goal_pose 工具会绕过 task 的任务接收，此时 task 不转发底盘运动指令。
+RViz /initialpose 定位工具仍按原方式使用。
+
+```text
+WAIT_GOAL -> WAIT_PLAN -> WAIT_ARRIVAL
+  -> ALIGN_YAW（位置到达，linear=0，低速转向）
+  -> WAIT_STOPPED（朝向达标，连续停稳 0.5 s）
+  -> GRASPING（执行 OPEN_DOOR） -> task_result=SUCCESS -> WAIT_GOAL
+异常 -> FAILED，输出零速度；若机械臂在执行则取消，原结果确认前不接下一轮。
+```
+
+进入最终对准前必须有当前目标关联的成功规划、新鲜 DWA GOAL_REACHED、有效 TF，
+位置误差不超过原 position_tolerance=0.15 m，且 odom 的平移和非平面角速度已停止。
+一旦接管，不再切回平移导航；位置漂出、TF/odom 失效、控制源失效或对准超时都失败。
+朝向或 odom 速度不满足条件时禁止触发机械臂；执行中继续检查，迟到的成功不能覆盖
+失败。重复目标不重置导航或对准，一轮只触发一次，失败不自动重试。
+
+最终 yaw 参数在 config/nav_open_door.yaml（叠加 nav_grasp.yaml），启动后只读：
+
+| 参数 | 默认值 | 用途 |
+| -- | -- | -- |
+| heading_tolerance | 0.05 rad | 初始无需转向或停止后重启转向的边界，来自 nav_grasp.yaml |
+| yaw_stop_tolerance | 0.03 rad | 已开始转向后的停止阈值，小于重启阈值，抑制阈值附近抖动 |
+| yaw_kp / yaw_kd | 0.8 / 0.4 | 比例控制，加实际 odom 角速度阻尼；无积分项 |
+| yaw_max_speed | 0.15 rad/s | 转向速度上限，约 8.6 度/s |
+| yaw_max_accel | 0.3 rad/s² | 转向加速度限制；停止指令直接为零 |
+| yaw_timeout_sec | 30 s | 从接管开始的对准/停稳等待期限 |
+| stop_hold_sec | 0.5 s | 朝向达标后必须连续停稳的时长 |
+| navigation_cmd_timeout_sec | 0.15 s | DWA 指令新鲜度门槛 |
+
+控制使用最短角度误差，接近目标时减速；角速度反馈用于减速到零，不在误差未换向时
+反向猛打。阈值间的噪声不会重新开始旋转，实际越过重启边界才再次闭环。以上是
+首轮测试参数，不是实车调参或运动性能验收结果。
+
+命令链只在外层组合 launch 调整，A*、DWA、AMCL、Safety Gate 核心和配置不修改：
+
+```text
+DWA --节点限定重映射--> /task/arrival/navigation_cmd
+  -> task（导航透传 / yaw 接管 / 停车，唯一 /cmd_vel_raw 发布者）
+  -> 原 Safety Gate -> /cmd_vel -> 底盘
+```
+
+重映射限定 dwa_controller，不改变 Safety Gate 订阅。task 对 DWA 来源、重复 raw
+发布者、数据新鲜度和时钟进度作检查，接管后异常就停车/失败。启动、空闲、失败、
+停稳和机械臂执行期间均输出零速度。task 心跳丢失由原 Safety Gate raw 超时停车；
+Safety Gate 的扫描保护和障碍停车继续生效，本功能不绕过它。
+
+现场重复测试可观察这些接口：
+
+```bash
+ros2 topic info /cmd_vel_raw -v
+ros2 topic info /task/arrival/navigation_cmd -v
+ros2 topic echo /task/open_door/status
+ros2 topic echo /cmd_vel
+```
+
+预期 raw 唯一发布者 nav_grasp_task、导航输入唯一发布者 dwa_controller，最终
+/cmd_vel 仍由 safety_gate 发布。记录 ALIGN_YAW、WAIT_STOPPED、SUCCESS/FAILED，
+确认对准期间 linear 全为 0、角速度受限，停车后才开始机械臂动作。若始终不收敛，
+先检查状态详情、TF/odom 和实车角速度反馈，再单独调整这份 YAML，不放宽停稳检查。
+
+原 fixed_grasp 模式用 arm_task:=fixed_grasp 选择，关闭最终 yaw 功能和命令重映射，
+保留原动作和接口。独立 open_door_mock.launch.py 仍用于不连接底盘的 RViz 测试。
+机械臂本身仍为 Mock，不代表实际门环接触或真实开门。
+
+```bash
+colcon test --executor sequential --packages-select arm_control task \
+  --ctest-args -R 'test_final_yaw|test_nav_grasp|test_open_door|test_fixed_grasp|test_grasp_server'
+```
+
+自动测试在隔离 ROS 域执行，使用测试 TF/odom、简单角速度响应模型、实际 DWA/Safety
+Gate 进程和实际 Mock 控制器；不启动真实底盘，不代替现场重复验收。
+
 ## DWA 导航后触发固定抓取（单点联动）
 
 `nav_grasp_task` 使用现有 DWA、planner、TF 和 odom，复用原固定抓取服务。
@@ -19,7 +119,7 @@ source install/setup.bash
 和抓取服务；如果 virtual 指向这个入口，无需更改快捷命令：
 
 ```bash
-ros2 launch arm_control virtual_arm_navigation.launch.py
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_task:=fixed_grasp
 ```
 
 启动时不会自动移动。完成定位后，直接运行原来的 run targeta（对应下面的
@@ -79,6 +179,7 @@ in-flight 状态，不自动续跑。原固定抓取程序和动作 YAML 没有�
 
 ```bash
 ros2 launch arm_control virtual_arm_navigation.launch.py \
+  arm_task:=fixed_grasp \
   grasp_config:="$PWD/src/arm_control/config/fixed_grasp.yaml" \
   params_file:="$PWD/src/task/config/nav_grasp.yaml"
 colcon test --packages-select arm_control task \

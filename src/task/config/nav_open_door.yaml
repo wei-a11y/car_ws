@@ -1,0 +1,22 @@
+# Layer on nav_grasp.yaml. All angles rad, speeds rad/s, acceleration rad/s^2.
+nav_grasp_task:
+  ros__parameters:
+    operation_name: OPEN_DOOR
+    grasp_service: /arm/open_door
+    cancel_service: /arm/cancel_open_door
+    status_topic: /task/open_door/status
+    final_yaw_enabled: true
+    navigation_cmd_topic: /task/arrival/navigation_cmd
+    navigation_cmd_node: /dwa_controller
+    raw_cmd_topic: /cmd_vel_raw
+    navigation_cmd_timeout_sec: 0.15
+    # Existing heading_tolerance=0.05 is the start/restart boundary.
+    yaw_stop_tolerance: 0.03
+    yaw_kp: 0.8
+    yaw_kd: 0.4
+    yaw_max_speed: 0.15
+    yaw_max_accel: 0.3
+    yaw_timeout_sec: 30.0
+    yaw_tick_timeout_sec: 0.2
+    yaw_clock_timeout_sec: 0.2
+    stop_hold_sec: 0.5

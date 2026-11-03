@@ -323,23 +323,27 @@ def test_goal_selector_retries_route_once_and_new_invocation_starts_next_round(t
         assert len(peers.navigation_goals) == 2
 
 
-def test_virtual_launch_includes_one_task_and_one_grasp_server():
+@pytest.mark.parametrize('operation', ['open_door', 'fixed_grasp'])
+def test_virtual_launch_includes_one_task_and_one_grasp_server(operation):
     virtual = runpy.run_path(str(ARM_SOURCE / 'launch/virtual_arm_navigation.launch.py'))
     actions = virtual['generate_launch_description']().entities
     # Navigation remains scoped to the existing JSP override; task stays outside it.
-    assert isinstance(actions[0], GroupAction)
+    assert isinstance(actions[1], GroupAction)
     includes = [action for action in actions if isinstance(action, IncludeLaunchDescription)]
     assert len(includes) == 2
+    context = LaunchContext()
+    context.launch_configurations['arm_task'] = operation
     for include in includes:
-        include.launch_description_source.get_launch_description(LaunchContext())
+        include.launch_description_source.get_launch_description(context)
     assert 'virtual_arm.launch.py' in str(includes[0].launch_description_source.location)
-    assert 'nav_grasp.launch.py' in str(includes[1].launch_description_source.location)
-    task = runpy.run_path(str(TASK_SOURCE / 'launch/nav_grasp.launch.py'))
+    filename = 'nav_open_door.launch.py' if operation == 'open_door' else 'nav_grasp.launch.py'
+    assert filename in str(includes[1].launch_description_source.location)
+    task = runpy.run_path(str(TASK_SOURCE / 'launch' / filename))
     nodes = [action for action in task['generate_launch_description']().entities
              if isinstance(action, LaunchNode)]
     assert len(nodes) == 2
     assert {node.node_executable for node in nodes} == {
-        'fixed_grasp_server', 'nav_grasp_task'}
+        'open_door_server' if operation == 'open_door' else 'fixed_grasp_server', 'nav_grasp_task'}
 
 
 @pytest.mark.parametrize('fault', [

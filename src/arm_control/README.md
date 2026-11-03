@@ -38,12 +38,17 @@ ros2 launch arm_control virtual_arm_navigation.launch.py \
   controller_type:=dwa map_yaml:=/absolute/path/to/room.yaml
 ```
 
-外层 launch 原样包含 `bringup/navigation.launch.py`，只对现有根节点
+外层 launch 包含原 `bringup/navigation.launch.py`，对现有根节点
 `/joint_state_publisher` 注入 `source_list` 和系统时间参数。
+默认 OPEN_DOOR 模式还对 DWA 做节点限定的速度话题重映射，由 task 统一选择导航、
+最终 yaw 和零速度指令，再经过原 Safety Gate；导航核心与 Safety Gate 配置不变。
 现有 RSP 和 RViz 各启动一次；没有第二个 RSP、没有额外静态底盘 TF。
 所有组件使用 `use_sim_time=false`。保留真实 `map -> odom -> base_footprint` 定位链。
-组合入口还包含 `task/nav_grasp.launch.py`，同时启动一个 task 和一个抓取服务。
+组合入口默认包含 `task/nav_open_door.launch.py`，同时启动一个 task 和一个开门服务。
 task 启动即等待目标，不需要手动 start；完成定位后运行 `run targeta` 即可。
+到位置后只做最终 yaw 闭环，朝向达标且连续停稳 0.5 s 后才触发现有 OPEN_DOOR。
+状态话题为 `/task/open_door/status`。使用 `arm_task:=fixed_grasp` 可选择原固定抓取。
+完整启动、参数和实车观察方法见 task/README.md；独立 Mock 显示入口不受影响。
 该组合入口需要工作区已构建 task；不要再单独启动 task/grasp 服务。
 
 `virtual_arm.launch.py` 只启动 Mock 控制器，不启动 RSP/JSP/RViz；单独追加到

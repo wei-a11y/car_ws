@@ -5,9 +5,11 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import GroupAction, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch_ros.actions import SetParametersFromFile
+from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch_ros.actions import SetParametersFromFile, SetRemap
 
 
 def generate_launch_description():
@@ -15,14 +17,23 @@ def generate_launch_description():
     bringup = Path(get_package_share_directory('bringup'))
     # This combined entry requires task; arm-only launch remains independent.
     task = Path(get_package_share_directory('task'))
+    door = PythonExpression(["'", LaunchConfiguration('arm_task'), "' == 'open_door'"])
     return LaunchDescription([
+        DeclareLaunchArgument('arm_task', default_value='open_door',
+                              choices=['open_door', 'fixed_grasp']),
         GroupAction([
             SetParametersFromFile(str(share / 'config/joint_state_sources.yaml')),
+            # Node-qualified: Safety Gate must continue to subscribe to /cmd_vel_raw.
+            SetRemap(src='dwa_controller:/cmd_vel_raw', dst='/task/arrival/navigation_cmd',
+                     condition=IfCondition(door)),
             IncludeLaunchDescription(PythonLaunchDescriptionSource(
                 str(bringup / 'launch/navigation.launch.py'))),
         ]),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(
             str(share / 'launch/virtual_arm.launch.py'))),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(
-            str(task / 'launch/nav_grasp.launch.py'))),
+            [str(task / 'launch') + '/', PythonExpression([
+                "'nav_open_door.launch.py' if '",
+                LaunchConfiguration('arm_task', default='open_door'),
+                "' == 'open_door' else 'nav_grasp.launch.py'"])])),
     ])
