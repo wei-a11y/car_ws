@@ -6,6 +6,9 @@ nav_grasp_task:
     cancel_service: /arm/cancel_open_door
     status_topic: /task/open_door/status
     final_yaw_enabled: true
+    # Execute the fixed arm sequence after arrival and continuous stop.
+    # No door-plane fitting, scan ROI, or fine-distance alignment in this mode.
+    fine_align_enabled: false
     navigation_cmd_topic: /task/arrival/navigation_cmd
     navigation_cmd_node: /dwa_controller
     raw_cmd_topic: /cmd_vel_raw

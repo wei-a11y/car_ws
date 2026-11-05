@@ -24,7 +24,7 @@ MoveIt 规划或真实机械臂驱动。
 ```bash
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-colcon build --packages-select arm_control task
+colcon build --packages-select car_description arm_control task
 source install/setup.bash
 ros2 launch arm_control virtual_arm_navigation.launch.py
 ```
@@ -40,15 +40,19 @@ ros2 launch arm_control virtual_arm_navigation.launch.py \
 
 外层 launch 包含原 `bringup/navigation.launch.py`，对现有根节点
 `/joint_state_publisher` 注入 `source_list` 和系统时间参数。
-默认 OPEN_DOOR 模式还对 DWA 做节点限定的速度话题重映射，由 task 统一选择导航、
-最终 yaw 和零速度指令，再经过原 Safety Gate；导航核心与 Safety Gate 配置不变。
+默认 align 模式对 DWA 做节点限定的速度话题重映射，由 task 统一选择导航、
+目标 yaw 粗调、雷达精调和零速度指令，再经过原 Safety Gate。
 现有 RSP 和 RViz 各启动一次；没有第二个 RSP、没有额外静态底盘 TF。
 所有组件使用 `use_sim_time=false`。保留真实 `map -> odom -> base_footprint` 定位链。
-组合入口默认包含 `task/nav_open_door.launch.py`，同时启动一个 task 和一个开门服务。
-task 启动即等待目标，不需要手动 start；完成定位后运行 `run targeta` 即可。
-到位置后只做最终 yaw 闭环，朝向达标且连续停稳 0.5 s 后才触发现有 OPEN_DOOR。
-状态话题为 `/task/open_door/status`。使用 `arm_task:=fixed_grasp` 可选择原固定抓取。
-完整启动、参数和实车观察方法见 task/README.md；独立 Mock 显示入口不受影响。
+组合入口默认包含 `task/nav_align.launch.py`，启动 task 和既有 OPEN_DOOR 服务。
+align 模式按既有 HOME 配置初始化 Mock 状态；等待关节反馈就绪、完成定位后发 A。
+雷达实时测量前方平面的相对距离和角度，用于精调；不需要提供门的地图坐标，
+也不做视觉识别。精调达标并连续停稳 0.5 s 后，单次触发 OPEN_DOOR Mock。
+动作期间底盘保持零速；`open_door_after_align:=false` 可选择只验证对准。
+状态话题为 `/task/align/status`；显式 `arm_task:=open_door` 为仅到点停稳后执行，
+`arm_task:=fixed_grasp` 为固定抓取模式。
+完整启动、机械臂收回检查、参数和观察方法见 [task/README.md](../task/README.md)；
+独立 Mock 显示入口不受影响。
 该组合入口需要工作区已构建 task；不要再单独启动 task/grasp 服务。
 
 `virtual_arm.launch.py` 只启动 Mock 控制器，不启动 RSP/JSP/RViz；单独追加到

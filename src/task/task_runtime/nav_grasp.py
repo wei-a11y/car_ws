@@ -24,6 +24,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from task_runtime.node import angle_error, stamp_ns, yaw_of
 from task_runtime.final_yaw import FinalYaw
+from task_runtime.door_alignment import DEFAULTS as ALIGN_DEFAULTS, DoorAlignment
 
 
 class NavGraspTask(Node):
@@ -39,7 +40,7 @@ class NavGraspTask(Node):
             controller_status_topic='/controller/dwa/status', odom_topic='/odom',
             start_service='/task/nav_grasp/start', status_topic='/task/nav_grasp/status',
             grasp_service='/arm/fixed_grasp', cancel_service='/arm/cancel_fixed_grasp',
-            operation_name='FIXED_GRASP', final_yaw_enabled=False,
+            operation_name='FIXED_GRASP', final_yaw_enabled=False, open_door_after_align=False,
             navigation_cmd_topic='/task/arrival/navigation_cmd', raw_cmd_topic='/cmd_vel_raw',
             navigation_cmd_node='/dwa_controller', navigation_cmd_timeout_sec=0.15,
             yaw_stop_tolerance=0.03, yaw_kp=0.8, yaw_kd=0.4, yaw_max_speed=0.15,
@@ -51,6 +52,7 @@ class NavGraspTask(Node):
             odom_max_age_sec=0.25, input_timeout_sec=1.0, future_tolerance_sec=0.05,
             planning_timeout_sec=10.0, navigation_timeout_sec=300.0,
             grasp_timeout_sec=70.0, tick_period_sec=0.05)
+        defaults.update(ALIGN_DEFAULTS)
         self.p = {}
         for name, default in defaults.items():
             value = self.declare_parameter(
@@ -58,7 +60,7 @@ class NavGraspTask(Node):
             if isinstance(default, bool):
                 if not isinstance(value, bool):
                     raise ValueError(f'{name} must be boolean')
-            elif isinstance(default, float):
+            elif isinstance(default, (int, float)):
                 if not math.isfinite(value) or value <= 0:
                     raise ValueError(f'{name} must be finite and positive')
             elif not value.strip():
@@ -104,11 +106,12 @@ class NavGraspTask(Node):
         self.timer = self.create_timer(self.p['tick_period_sec'], self.tick,
                                        clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.motion = FinalYaw(self) if self.p['final_yaw_enabled'] else None
+        self.fine = DoorAlignment(self) if self.p['fine_align_enabled'] else None
         self.publish_status()
 
     def publish_status(self):
         data = json.dumps(dict(
-            task_id=self.task_id, state=self.state, detail=self.detail,
+            detail=self.detail, state=self.state, task_id=self.task_id,
             operation=self.p['operation_name'],
             goal_stamp_ns=self.goal_stamp, trigger_count=self.trigger_count,
             grasp_result=self.grasp_result,
@@ -144,6 +147,8 @@ class NavGraspTask(Node):
         self.task_result = None
         if self.motion is not None:
             self.motion.reset()
+        if self.fine is not None:
+            self.fine.reset()
 
     def on_goal(self, msg):
         try:
@@ -172,6 +177,11 @@ class NavGraspTask(Node):
             self.goal_received = time.monotonic()
             self.path, self.planner_success, self.stop_since = None, False, None
             self.controller_code, self.controller_received = '', 0.0
+            if self.fine is not None:
+                issue = self.fine.arm_issue()
+                if issue:
+                    self.fail(issue)
+                    return
             self.set_state('WAIT_PLAN', 'Waiting for this goal stamp to receive a successful path')
             self.goal_pub.publish(msg)
             if self.path_cache is not None:
@@ -184,7 +194,7 @@ class NavGraspTask(Node):
     def on_path(self, msg):
         self.path_cache = msg
         if self.goal is not None and self.state in (
-                'WAIT_PLAN', 'WAIT_ARRIVAL', 'ALIGN_YAW', 'WAIT_STOPPED', 'GRASPING'):
+                'WAIT_PLAN', 'WAIT_ARRIVAL', 'ALIGN_YAW', 'ALIGN_FINE', 'WAIT_STOPPED', 'GRASPING'):
             self.accept_path(msg)
 
     def accept_path(self, msg):
@@ -219,7 +229,7 @@ class NavGraspTask(Node):
             if entry.name == 'planner':
                 self.diagnostic_cache = entry
                 if self.goal is not None and self.state in (
-                        'WAIT_PLAN', 'WAIT_ARRIVAL', 'ALIGN_YAW', 'WAIT_STOPPED', 'GRASPING'):
+                        'WAIT_PLAN', 'WAIT_ARRIVAL', 'ALIGN_YAW', 'ALIGN_FINE', 'WAIT_STOPPED', 'GRASPING'):
                     self.accept_diagnostic(entry)
 
     def accept_diagnostic(self, entry):
@@ -242,7 +252,7 @@ class NavGraspTask(Node):
         return (stamp.sec >= 0 and stamp.nanosec < 10**9 and stamp_ns(stamp) > 0 and
                 -self.p['future_tolerance_sec'] <= age <= limit)
 
-    def base_issue(self, require_heading=True, require_stopped=True):
+    def base_issue(self, require_heading=True, require_stopped=True, require_translation=True):
         msg = self.odom
         if msg is None or time.monotonic() - self.odom_received > self.p['input_timeout_sec']:
             return 'ODOM_MISSING_OR_STALE'
@@ -254,7 +264,8 @@ class NavGraspTask(Node):
         values = (v.linear.x, v.linear.y, v.linear.z, v.angular.x, v.angular.y, v.angular.z)
         if not all(math.isfinite(value) for value in values):
             return 'ODOM_NONFINITE'
-        if (math.hypot(*values[:3]) > self.p['stopped_linear_tolerance'] or
+        if (math.hypot(*(values[:3] if require_translation else values[1:3])) >
+                self.p['stopped_linear_tolerance'] or
                 math.hypot(*(values[3:] if require_stopped else values[3:5])) >
                 self.p['stopped_angular_tolerance']):
             return 'BASE_MOVING'
@@ -267,9 +278,13 @@ class NavGraspTask(Node):
             if not all(math.isfinite(value) for value in (position.x, position.y, position.z)):
                 return 'TF_NONFINITE'
             target = self.goal.pose
-            if math.hypot(position.x - target.position.x,
-                          position.y - target.position.y) > self.p['position_tolerance']:
-                return 'POSITION_NOT_REACHED'
+            distance = math.hypot(position.x - target.position.x,
+                                  position.y - target.position.y)
+            if distance > self.p['position_tolerance']:
+                return (f'POSITION_NOT_REACHED: distance={distance:.4f} m; '
+                        f'limit={self.p["position_tolerance"]:.4f} m; '
+                        f'current=({position.x:.4f}, {position.y:.4f}); '
+                        f'target=({target.position.x:.4f}, {target.position.y:.4f})')
             self.current_yaw_error = angle_error(yaw_of(target.orientation),
                                                  yaw_of(transform.transform.rotation))
             if require_heading and abs(self.current_yaw_error) > self.p['heading_tolerance']:
@@ -321,6 +336,29 @@ class NavGraspTask(Node):
         self.accept_after_ros = self.get_clock().now().nanoseconds
         self.set_state('WAIT_GOAL', detail)
 
+    def complete_alignment(self, wall):
+        self.motion.stop()
+        self.fine.hold_yaw_error = self.current_yaw_error
+        self.task_result = 'ALIGN_SUCCESS'
+        self.publish_status()
+        if self.p['open_door_after_align']:
+            self.trigger_operation(wall)
+        else:
+            self.wait_for_goal('ALIGN_SUCCESS: fine alignment and continuous stop confirmed')
+
+    def trigger_operation(self, wall):
+        """Reuse the existing once-only service request for either arrival mode."""
+        if not self.grasp_client.service_is_ready():
+            self.detail = f'Stopped; waiting for the {self.p["operation_name"]} service'
+            return
+        if self.trigger_count:
+            return
+        # Commit before sending: errors must never cause an automatic retry.
+        self.trigger_count = 1
+        self.grasp_started = wall
+        self.set_state('GRASPING', f'Waiting for {self.p["operation_name"]} SUCCESS/FAILED')
+        self.grasp_future = self.grasp_client.call_async(Trigger.Request())
+
     def tick(self):
         try:
             self.tick_checked()
@@ -343,13 +381,23 @@ class NavGraspTask(Node):
             if ros <= 0 or (self.last_ros is not None and ros < self.last_ros):
                 self.fail('CLOCK_INVALID: time is absent or moved backwards')
         self.last_ros = ros
+        if self.fine is not None and self.state not in ('WAIT_GOAL', 'FAILED', 'GRASPING'):
+            issue = self.fine.arm_issue()
+            if issue:
+                self.fail(issue)
         if (self.motion is not None and self.motion.active and
                 self.state not in ('WAIT_GOAL', 'FAILED')):
             issue = self.motion.issue()
             if issue or not self.controller_ready():
                 self.fail(issue or 'DWA_ARRIVAL_STATUS_LOST')
         if self.state == 'GRASPING':
-            issue = self.base_issue()
+            # Fine alignment follows the observed door normal, which can differ
+            # from the coarse map yaw. Keep monitoring base pose and stopped odom.
+            issue = self.base_issue(require_heading=self.fine is None)
+            if (not issue and self.fine is not None and
+                    abs(angle_error(self.current_yaw_error, self.fine.hold_yaw_error)) >
+                    self.p['heading_tolerance']):
+                issue = 'ALIGNED_HEADING_LOST'
             if issue:
                 self.fail(f'BASE_CONDITION_LOST: {issue}')
             elif wall - self.grasp_started > self.p['grasp_timeout_sec']:
@@ -357,7 +405,7 @@ class NavGraspTask(Node):
         self.collect_result()
         if self.state == 'FAILED' and self.grasp_future is None:
             self.wait_for_goal(f'Previous task FAILED: {self.detail}; waiting for a new goal')
-        if self.state not in ('WAIT_PLAN', 'WAIT_ARRIVAL', 'ALIGN_YAW', 'WAIT_STOPPED'):
+        if self.state not in ('WAIT_PLAN', 'WAIT_ARRIVAL', 'ALIGN_YAW', 'ALIGN_FINE', 'WAIT_STOPPED'):
             return
         if wall - self.navigation_started > self.p['navigation_timeout_sec']:
             self.fail('NAVIGATION_TIMEOUT')
@@ -369,7 +417,21 @@ class NavGraspTask(Node):
             return
         if self.state == 'WAIT_PLAN':
             self.set_state('WAIT_ARRIVAL', 'Waiting for arrival, heading and stopped feedback')
+        if self.fine is not None:
+            if self.fine.active:
+                self.fine.step(wall)
+                return
+            # Before any coarse rotation, reserve a full circular envelope plus
+            # the fine translation budget. Missing rear/side observations fail closed.
+            if self.controller_ready():
+                self.fine.scan_points()
         if self.motion is not None and not self.motion.align(wall):
+            return
+        if self.fine is not None:
+            # Coarse yaw must be stationary before changing control stages.
+            if self.base_issue() is None:
+                self.stop_since = None
+                self.fine.step(wall)
             return
         issue = self.base_issue()
         if (issue or self.controller_code != 'GOAL_REACHED' or
@@ -384,16 +446,7 @@ class NavGraspTask(Node):
             self.set_state('WAIT_STOPPED', 'Confirming continuous stopped interval')
         if wall - self.stop_since < self.p['stop_hold_sec']:
             return
-        if not self.grasp_client.service_is_ready():
-            self.detail = 'Stopped; waiting for the fixed grasp service'
-            return
-        if self.trigger_count:
-            return
-        # Commit before sending: errors must never cause an automatic retry.
-        self.trigger_count = 1
-        self.grasp_started = wall
-        self.set_state('GRASPING', f'Waiting for {self.p["operation_name"]} SUCCESS/FAILED')
-        self.grasp_future = self.grasp_client.call_async(Trigger.Request())
+        self.trigger_operation(wall)
 
 
 def main(args=None):

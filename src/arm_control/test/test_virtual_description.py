@@ -63,3 +63,22 @@ def test_private_broadcaster_and_source_configuration():
     assert set(sources) == {'/joint_state_publisher'}
     assert sources['/joint_state_publisher']['ros__parameters']['source_list'] == [
         '/virtual_arm/joint_states']
+
+
+def test_alignment_mock_initializes_from_existing_home():
+    config = SOURCE / 'config/open_door.yaml'
+    expected = yaml.safe_load(config.read_text())['poses']['HOME']['positions']
+    robot = ET.fromstring(virtual_arm_description(URDF, INITIAL, config))
+    actual = {j.get('name'): float(j.findtext("state_interface[@name='position']/param"))
+              for j in robot.find('ros2_control').findall('joint')}
+    assert [actual[j] for j in ARM_JOINTS] == expected
+    original = yaml.safe_load(INITIAL.read_text())['initial_positions']
+    assert all(actual[j] == original[j] for j in VIRTUAL_JOINTS if j not in ARM_JOINTS)
+
+
+@pytest.mark.parametrize('positions', [[0.], [0., 0., 99., 0., 0.]])
+def test_alignment_mock_rejects_invalid_home(tmp_path, positions):
+    config = tmp_path / 'home.yaml'
+    config.write_text(yaml.safe_dump({'poses': {'HOME': {'positions': positions}}}))
+    with pytest.raises(ValueError):
+        virtual_arm_description(URDF, INITIAL, config)

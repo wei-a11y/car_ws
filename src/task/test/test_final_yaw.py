@@ -110,6 +110,11 @@ def yaw_system(fake_grasp=True, overrides=()):
 
 def test_closed_loop_then_continuous_stop_and_once_only():
     with yaw_system(overrides=(('stop_hold_sec', 0.5),)) as (task, peers, driver, executor):
+        # The default task needs arrival/stop feedback, without any door scan.
+        assert task.fine is None
+        subscriptions = task.get_subscriber_names_and_types_by_node(
+            task.get_name(), task.get_namespace())
+        assert '/scan' not in dict(subscriptions)
         peers.pose[2] = 0.25
         driver.auto = True
         goal = peers.send_goal()
@@ -138,6 +143,30 @@ def test_closed_loop_then_continuous_stop_and_once_only():
         peers.goals.publish(goal)
         spin_for(executor, 0.2)
         assert peers.calls == task.trigger_count == 1
+
+
+@pytest.mark.parametrize('arrival_distance', [None, 0.147])
+def test_arrival_margin_handles_small_pose_update_without_widening_task_guard(arrival_distance):
+    deployment = yaml.safe_load((TASK_SOURCE.parent / 'urdf/config/navigation_baseline.yaml').read_text())
+    deployed_distance = deployment['dwa_controller']['ros__parameters']['goal_tolerance']
+    with yaw_system() as (task, peers, driver, executor):
+        peers.pose[:] = [1.0 - (deployed_distance if arrival_distance is None else
+                               arrival_distance), 1.0, 0.25]
+        driver.auto = True
+        peers.send_goal()
+        pump(executor, lambda: task.state == 'ALIGN_YAW')
+        assert peers.calls == 0
+        # Reproduce the small pose change observed after DWA latched arrival.
+        peers.pose[0] -= 0.006
+        if arrival_distance is None:
+            pump(executor, lambda: peers.calls == 1, timeout=12)
+            assert task.trigger_count == 1
+            peers.release.set_result(True)
+            pump(executor, lambda: task.task_result == 'SUCCESS')
+        else:
+            pump(executor, lambda: task.task_result == 'FAILED')
+            assert peers.calls == task.trigger_count == 0
+            assert 'POSITION_NOT_REACHED: distance=0.1530 m; limit=0.1500 m' in task.detail
 
 
 def test_no_yaw_before_position_arrival_and_normal_navigation_forwarding():
@@ -309,8 +338,8 @@ raise SystemExit(service.run())
                 'safety_gate']
             assert [p.node_name for p in peers.get_publishers_info_by_topic(
                 '/task/arrival/navigation_cmd')] == ['dwa_controller']
-            assert any(s.node_name == 'safety_gate' for s in peers.get_subscriptions_info_by_topic(
-                '/cmd_vel_raw'))
+            pump(executor, lambda: any(s.node_name == 'safety_gate' for s in
+                 peers.get_subscriptions_info_by_topic('/cmd_vel_raw')))
             assert not any(s.node_name == 'safety_gate' for s in
                            peers.get_subscriptions_info_by_topic('/task/arrival/navigation_cmd'))
             assert task.state == 'WAIT_GOAL'

@@ -22,6 +22,9 @@ dwa_controller:
     use_sim_time: true
     planning_frame: map
     base_frame: base_footprint
+    # Stop inside the task's 0.15 m position guard, leaving room for
+    # localization updates during final yaw; fine travel still uses that guard.
+    goal_tolerance: 0.10
 
 lqr_controller:
   ros__parameters:

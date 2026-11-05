@@ -113,6 +113,9 @@ class Peers(Node):
         if self.emit_odom:
             odom = Odometry()
             odom.header.frame_id, odom.child_frame_id = self.odom_frame, 'base_footprint'
+            odom.pose.pose.position.x, odom.pose.pose.position.y = self.pose[:2]
+            odom.pose.pose.orientation.z = math.sin(self.pose[2] / 2)
+            odom.pose.pose.orientation.w = math.cos(self.pose[2] / 2)
             value = stamp_ns(stamp) + self.odom_offset
             odom.header.stamp.sec, odom.header.stamp.nanosec = divmod(value, 10**9)
             v = odom.twist.twist
@@ -323,10 +326,13 @@ def test_goal_selector_retries_route_once_and_new_invocation_starts_next_round(t
         assert len(peers.navigation_goals) == 2
 
 
-@pytest.mark.parametrize('operation', ['open_door', 'fixed_grasp'])
+@pytest.mark.parametrize('operation', [None, 'open_door', 'fixed_grasp'])
 def test_virtual_launch_includes_one_task_and_one_grasp_server(operation):
     virtual = runpy.run_path(str(ARM_SOURCE / 'launch/virtual_arm_navigation.launch.py'))
     actions = virtual['generate_launch_description']().entities
+    if operation is None:
+        operation = actions[0].default_value[0].text
+        assert operation == 'align'
     # Navigation remains scoped to the existing JSP override; task stays outside it.
     assert isinstance(actions[1], GroupAction)
     includes = [action for action in actions if isinstance(action, IncludeLaunchDescription)]
@@ -336,14 +342,15 @@ def test_virtual_launch_includes_one_task_and_one_grasp_server(operation):
     for include in includes:
         include.launch_description_source.get_launch_description(context)
     assert 'virtual_arm.launch.py' in str(includes[0].launch_description_source.location)
-    filename = 'nav_open_door.launch.py' if operation == 'open_door' else 'nav_grasp.launch.py'
+    filename = {'align': 'nav_align.launch.py', 'open_door': 'nav_open_door.launch.py',
+                'fixed_grasp': 'nav_grasp.launch.py'}[operation]
     assert filename in str(includes[1].launch_description_source.location)
     task = runpy.run_path(str(TASK_SOURCE / 'launch' / filename))
     nodes = [action for action in task['generate_launch_description']().entities
              if isinstance(action, LaunchNode)]
     assert len(nodes) == 2
     assert {node.node_executable for node in nodes} == {
-        'open_door_server' if operation == 'open_door' else 'fixed_grasp_server', 'nav_grasp_task'}
+        'fixed_grasp_server' if operation == 'fixed_grasp' else 'open_door_server', 'nav_grasp_task'}
 
 
 @pytest.mark.parametrize('fault', [

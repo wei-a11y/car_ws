@@ -1,8 +1,137 @@
 # 基础取送货任务
 
-## 当前默认：到 A 后最终 yaw 对准，再执行 OPEN_DOOR
+## 当前默认：雷达精调、停稳后触发 OPEN_DOOR Mock
 
-组合入口默认 arm_task:=open_door，复用现有 OPEN_DOOR Mock 八步程序和独立动作
+默认 `arm_task:=align`，导航到 A 后，使用雷达实时估计前方平面的相对距离和角度，
+再低速精调。不需要提供门的地图坐标，也不做视觉或门身份识别；需要配置的
+`fine_target_distance` 是希望车与平面保持的距离（当前 1.00 m），不是门的地图位置。
+点数不足时报告实际点数、所需点数及底盘坐标系中的取点区域，以便检查回波。
+
+组合入口启动现有 OPEN_DOOR 服务；两阶段对准成功并连续
+停稳 0.5 s 后发布 ALIGN_SUCCESS，再单次调用 `/arm/open_door`，执行既有 Mock 序列。
+沿用原 goal_selector、task 去重/规划关联、FinalYaw 闭环和唯一 raw 速度发布者。
+A 的 x/y/yaw 继续来自 `config/waypoints.yaml`。A 应位于柜门前、朝向柜门，
+在有全周转动空间的预对准位置；主要朝向调整在这里完成，随后只作小范围雷达修正。
+不自动生成中间点；A 的现场可达性和预对准空间需在当前地图确认。
+
+2026-11-05 到点衔接修正：部署配置 `car_description/config/navigation_baseline.yaml`
+将 DWA `goal_tolerance` 收紧为 0.10 m，task 的 `position_tolerance` 保持 0.15 m。
+避免刚进入 0.15 m 边界就停止导航，随后转向时一次小幅定位更新导致任务失败；
+并不保证任意定位跳变或精调行程始终落在到点范围内，超限仍会停车。
+位置超限日志现在包含实际距离、上限、当前位置和目标；雷达精调误差超限日志
+包含测得距离、目标、距离误差及角度误差。已有失败轮次不会自动恢复，重启并重新发目标。
+
+```text
+导航到 A 附近 -> ALIGN_YAW（原目标 yaw 闭环，平移为零）
+  -> ALIGN_FINE（雷达法线 yaw 微调，再低速前进调距）
+  -> WAIT_STOPPED（雷达误差持续达标、实际连续停稳 >=0.5 s）
+  -> task_result=ALIGN_SUCCESS -> GRASPING（底盘持续零速，执行 OPEN_DOOR Mock）
+  -> task_result=SUCCESS，WAIT_GOAL
+异常 -> FAILED，保留 task_result=FAILED；动作执行中取消并等待其终态，不自动重试。
+```
+
+精调配置在 `config/nav_align.yaml`，叠加原 nav_grasp/nav_open_door 参数。
+真实 RPLidar 使用扫描起始时间戳。2026-11-04 只读实测正常扫描年龄最高
+0.264 s（采集约 0.135 s，加等待下一帧），原 task 的 0.25 s 门槛会误触发停车；
+`fine_scan_timeout_sec` 已改为 0.30 s，与未修改的 Safety Gate 一致。
+接收超时、时间戳失效、frame 不匹配现在分别报告；状态 JSON 优先显示 detail，
+便于原始 `ros2 topic echo` 直接看到故障代码。参数只读，需重启组合 launch 后生效。
+
+前方 ROI 点先通过扫描时间的 TF 转到 base_footprint，再以确定性 RANSAC + TLS
+拟合直线；点数、线段长度、内点比例、残差都需达标。距离为底盘原点到柜门的垂距，
+yaw 为朝向柜门的法线方向。当前目标距离 1.00 m、距离容差 0.01 m、yaw 容差 0.02 rad；
+速度上限 0.025 m/s、0.06 rad/s，累计 odom 行程 <=0.10 m、累计转角 <=0.15 rad，
+初始及运行误差分别限制为 0.08 m / 0.12 rad，精调期限 25 s。
+误差超限、观测失效、漂离 A、速度异常或运动预算超限均失败停车。
+
+现有 Safety Gate **禁止倒车**，故距离过近、需倒车时返回
+`FINE_TOO_CLOSE_REVERSE_UNSUPPORTED`；应重新选择较远的 A，不能靠负速度调距。
+源码雷达前移 0.155 m，Gate 释放距离为 0.65 m；
+不能将底盘距离、雷达射线距离和车体净空混用；未改动 Gate 参数。
+
+接管前和接管期间要求完整 360° 扫描，检查所有有效回波到 base_footprint 的距离，
+保守预留 `fine_robot_radius + fine_clearance_margin + fine_max_travel = 0.555 m`
+的圆形空间。侧后方障碍、盲区、NaN/非法回波、雷达/TF/Odom 失效均停止；
++Inf 仅按现有 Gate 的无回波约定处理。该检查是二维扫描和配置包络的保守检查，
+不能证明扫描平面之外的空间或未验证的机械臂包络安全。直线拟合也不能识别柜门身份；
+需让 A 面向唯一目标平面，歧义或点数不足会失败。
+
+导航和对准期间通过 `/virtual_arm/joint_states` 检查全部八个关节的位置和速度，
+直接读取既有 `arm_control/config/open_door.yaml` 的 HOME 与
+`initial_positions.yaml` 的滑台/夹爪收回值，不复制 HOME 管理、不自动执行 HOME。
+关节缺失、姿态不符、运动或数据过期时禁止导航和对准。夹爪接受原配置的
+静止 OPEN 或初始闭合终态，以兼容 OPEN_DOOR 的最终收回姿态。
+进入 GRASPING 后允许机械臂按原序列展开，底盘保持零速度并持续检查 TF/Odom、
+时钟和控制源；底盘运动或反馈丢失会复用原取消接口中止动作。
+组合入口的 align 模式直接用既有 HOME 初始化 Mock 硬件状态，不发回 HOME 轨迹，
+不启动新的 HOME 管理。原独立虚拟机械臂和 open_door/fixed_grasp 模式仍使用原初始化。
+启动后等待虚拟控制器 active、关节反馈就绪，再发 A。真实机械臂仍需使用其既有收回接口。
+
+```bash
+cd /home/xinxinzi/cars_ws/car_ws
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+colcon build --packages-select car_description arm_control task
+source install/setup.bash
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_task:=align controller_type:=dwa
+```
+
+真实底盘和雷达仍用原启动方式；结束旧导航/task 后再启动此组合入口。
+另一终端加载相同环境。真实机械臂应在 `align_params_file` 中使用实际关节状态话题，
+不能用虚拟反馈代替真实收回确认。
+定位完成且确认 A 位于合适空间后：
+
+```bash
+ros2 run task goal_selector --ros-args -p target:=A
+ros2 topic echo /task/align/status
+ros2 topic info /cmd_vel_raw -v
+ros2 topic echo /cmd_vel
+```
+
+`/cmd_vel_raw` 唯一发布者应为 nav_grasp_task，DWA 通过节点限定重映射发布到
+`/task/arrival/navigation_cmd`；最终 `/cmd_vel` 仍只有 safety_gate 发布。
+粗调、精调与 DWA 互斥；停稳、成功、失败、空闲期间 task 输出零。
+`/task/align/status` 沿用原持久 String JSON，默认 `operation=OPEN_DOOR`。
+先发布 `task_result=ALIGN_SUCCESS`，再进入 `GRASPING`；一轮 `trigger_count=1`，
+原动作服务返回成功后才发布 `task_result=SUCCESS`、`grasp_result=SUCCESS`。
+对准失败不触发动作；迟到的动作成功不会覆盖失败。
+仅验证对准、暂不执行 Mock 动作时，保留以下显式开关；这时不启动开门服务，
+停稳后以 `ALIGN_SUCCESS` 结束，`trigger_count=0`：
+
+```bash
+ros2 launch arm_control virtual_arm_navigation.launch.py \
+  arm_task:=align open_door_after_align:=false
+```
+
+重复请求不重新开始，下一轮仍需新的目标时间戳。
+不要同时启动旧 open_door task，或向 /goal_pose 另发导航目标。
+
+若改扫描 frame、距离或关节话题，请复制 nav_align.yaml 后使用
+`align_params_file:=/absolute/path/nav_align.yaml`。当前源码 URDF 为 `laser`；
+实际 `/scan` frame 必须与 TF 和既有 Safety Gate 部署一致，不能伪造 TF 或绕过保护。
+独立 `ros2 launch task nav_align.launch.py` 只在已正确重映射 DWA 的导航中使用。
+
+```bash
+ctest --test-dir build/task \
+  -R 'test_door_alignment|test_final_yaw|test_nav_grasp' --output-on-failure
+```
+
+新测试覆盖拟合、粗/精阶段互斥、闭环收敛、0.5 s 停稳重置、累计运动限制、
+传感器/控制源/机械臂故障、真实 Safety Gate 的速度转发与 raw 看门狗。
+测试采用隔离 ROS 域、合成柜门扫描和底盘响应模型，不启动真实底盘，
+不代表已完成实车或 Gazebo 柜门场景验收。
+
+2026-11-04 最新验证：`colcon build --packages-select arm_control task` 通过；
+三组 CTest 合计 96 项通过（两阶段对准/开门 49、原 yaw 26、原 task 21）。
+覆盖真实 Mock 控制器与原 OPEN_DOOR 服务的两轮执行、夹爪张开终态、仅对准开关、
+重复目标、底盘运动/朝向变化取消、迟到成功不覆盖失败和对准失败不触发。
+最终回归在允许本机 DDS 通信的隔离 ROS 域中完成；受限环境中的一次运行出现输入
+超时停车，未放宽任何安全或里程计阈值。组合入口 `--show-args` 已显示
+`open_door_after_align` 默认 true。以上是 Mock/合成扫描闭环验证，现场柜门调距仍需实测。
+
+## 可选：仅到点停稳后执行（arm_task:=open_door）
+
+组合入口显式选择 arm_task:=open_door，复用现有 OPEN_DOOR Mock 八步程序和独立动作
 YAML。只用 map/base_footprint TF 和 odom 做最终朝向闭环，不做视觉、柜门识别、
 雷达精对准或 MoveIt。A 点继续读取 config/waypoints.yaml，不在控制代码复制坐标。
 

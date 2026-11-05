@@ -5,15 +5,16 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import EmitEvent, RegisterEventHandler
+from launch.actions import DeclareLaunchArgument, EmitEvent, OpaqueFunction, RegisterEventHandler
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 from arm_control.description import virtual_arm_description
 
 
-def generate_launch_description():
+def launch_arm(context):
     share = Path(get_package_share_directory('arm_control'))
     description = Path(get_package_share_directory('car_description')) / 'urdf/car_urdf.urdf'
     manager = Node(
@@ -23,7 +24,8 @@ def generate_launch_description():
         namespace='virtual_arm', output='screen',
         parameters=[str(share / 'config/virtual_controllers.yaml'), {
             'robot_description': virtual_arm_description(
-                description, share / 'config/initial_positions.yaml'),
+                description, share / 'config/initial_positions.yaml',
+                LaunchConfiguration('virtual_home_config').perform(context)),
             'use_sim_time': False,
         }],
         # use_local_topics publishes under the broadcaster's private namespace.
@@ -40,7 +42,15 @@ def generate_launch_description():
             return [EmitEvent(event=Shutdown(reason='Virtual arm controller activation failed'))]
         return []
 
-    return LaunchDescription([
+    return [
         RegisterEventHandler(OnProcessExit(target_action=spawner, on_exit=spawned)),
         manager, spawner,
+    ]
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument('virtual_home_config', default_value='',
+                              description='Optional existing HOME YAML for Mock initial state'),
+        OpaqueFunction(function=launch_arm),
     ])

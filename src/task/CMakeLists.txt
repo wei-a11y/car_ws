@@ -46,6 +46,10 @@ if(BUILD_TESTING)
     ENV "PYTHONDONTWRITEBYTECODE=1" "ROS_LOCALHOST_ONLY=1"
       "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
+  ament_add_pytest_test(test_door_alignment test/test_door_alignment.py TIMEOUT 180
+    ENV "PYTHONDONTWRITEBYTECODE=1" "ROS_LOCALHOST_ONLY=1"
+      "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
+    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   foreach(recovery_test recovery_core gazebo_backend recovery_launch recovery_node)
     ament_add_pytest_test(test_task_${recovery_test} test/test_${recovery_test}.py
       TIMEOUT 150

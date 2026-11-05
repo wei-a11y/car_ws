@@ -150,6 +150,8 @@ class FinalYaw:
         if not issue:
             if self.active and node.state == 'ALIGN_YAW':
                 msg.angular.z = self.command
+            elif self.active and node.state == 'ALIGN_FINE':
+                msg = node.fine.command
             elif not self.active and node.state in ('WAIT_PLAN', 'WAIT_ARRIVAL'):
                 msg = self.navigation
         self.publisher.publish(msg)

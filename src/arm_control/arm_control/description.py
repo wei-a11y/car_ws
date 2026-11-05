@@ -31,7 +31,7 @@ def joint_bounds(urdf_file):
     return bounds
 
 
-def virtual_arm_description(urdf_file, initial_positions_file):
+def virtual_arm_description(urdf_file, initial_positions_file, home_config=None):
     """
     Register virtual manipulator hardware without Gazebo or wheel interfaces.
 
@@ -43,6 +43,11 @@ def virtual_arm_description(urdf_file, initial_positions_file):
     initial = yaml.safe_load(Path(initial_positions_file).read_text())['initial_positions']
     if set(initial) != set(VIRTUAL_JOINTS):
         raise ValueError('Initial positions must contain exactly the eight virtual joints')
+    if home_config:
+        home = yaml.safe_load(Path(home_config).read_text())['poses']['HOME']['positions']
+        if not isinstance(home, list) or len(home) != len(ARM_JOINTS):
+            raise ValueError('HOME must contain five arm positions')
+        initial.update(zip(ARM_JOINTS, home))
     robot = ET.parse(urdf_file).getroot()
     for tag in ('ros2_control', 'gazebo'):
         for element in robot.findall(tag):

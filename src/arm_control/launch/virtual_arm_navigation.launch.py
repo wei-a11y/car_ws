@@ -17,10 +17,10 @@ def generate_launch_description():
     bringup = Path(get_package_share_directory('bringup'))
     # This combined entry requires task; arm-only launch remains independent.
     task = Path(get_package_share_directory('task'))
-    door = PythonExpression(["'", LaunchConfiguration('arm_task'), "' == 'open_door'"])
+    door = PythonExpression(["'", LaunchConfiguration('arm_task'), "' != 'fixed_grasp'"])
     return LaunchDescription([
-        DeclareLaunchArgument('arm_task', default_value='open_door',
-                              choices=['open_door', 'fixed_grasp']),
+        DeclareLaunchArgument('arm_task', default_value='align',
+                              choices=['align', 'open_door', 'fixed_grasp']),
         GroupAction([
             SetParametersFromFile(str(share / 'config/joint_state_sources.yaml')),
             # Node-qualified: Safety Gate must continue to subscribe to /cmd_vel_raw.
@@ -29,11 +29,18 @@ def generate_launch_description():
             IncludeLaunchDescription(PythonLaunchDescriptionSource(
                 str(bringup / 'launch/navigation.launch.py'))),
         ]),
+        DeclareLaunchArgument('open_door_after_align', default_value='true',
+                              choices=['true', 'false'],
+                              description='Trigger existing OPEN_DOOR after two-stage alignment'),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(
-            str(share / 'launch/virtual_arm.launch.py'))),
+            str(share / 'launch/virtual_arm.launch.py')),
+            launch_arguments={'virtual_home_config': PythonExpression([
+                "'", str(share / 'config/open_door.yaml'), "' if '",
+                LaunchConfiguration('arm_task'), "' == 'align' else ''"])}.items()),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(
             [str(task / 'launch') + '/', PythonExpression([
-                "'nav_open_door.launch.py' if '",
-                LaunchConfiguration('arm_task', default='open_door'),
-                "' == 'open_door' else 'nav_grasp.launch.py'"])])),
+                "'nav_align.launch.py' if '", LaunchConfiguration('arm_task'),
+                "' == 'align' else ('nav_open_door.launch.py' if '",
+                LaunchConfiguration('arm_task'),
+                "' == 'open_door' else 'nav_grasp.launch.py')"])])),
     ])

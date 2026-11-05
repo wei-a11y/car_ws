@@ -14,7 +14,8 @@ nav_grasp_task:
     status_topic: /task/nav_grasp/status
     grasp_service: /arm/fixed_grasp
     cancel_service: /arm/cancel_fixed_grasp
-    # Matches the deployed DWA distance acceptance; heading is additionally checked here.
+    # Keep wider than deployed DWA acceptance (0.10 m) for alignment margin.
+    # Heading and continuous stop are additionally checked here.
     position_tolerance: 0.15
     heading_tolerance: 0.05
     # Current 0.05 m grid may shift the path endpoint by up to 0.0354 m.

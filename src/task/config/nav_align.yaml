@@ -1,0 +1,47 @@
+# Layer on nav_grasp.yaml and nav_open_door.yaml.
+# nav_align.launch.py enables OPEN_DOOR after alignment by default;
+# open_door_after_align:=false retains alignment-only validation.
+nav_grasp_task:
+  ros__parameters:
+    operation_name: ALIGN
+    status_topic: /task/align/status
+    fine_align_enabled: true
+    stop_hold_sec: 0.5
+    scan_topic: /scan
+    scan_frame: laser  # Current URDF; override to the actual scan frame with valid TF.
+    arm_state_topic: /virtual_arm/joint_states
+    # Real scans are stamped at scan start (~0.135 s acquisition + next-scan wait).
+    # Measured normal age reaches 0.264 s; match the unchanged Safety Gate watchdog.
+    fine_scan_timeout_sec: 0.30
+    fine_arm_timeout_sec: 0.25
+    fine_arm_tolerance: 0.05
+    fine_slide_tolerance: 0.01
+    fine_gripper_tolerance: 0.005
+    fine_arm_velocity_tolerance: 0.02
+    # Coordinates below are in base_footprint, including the actual laser extrinsic.
+    fine_roi_x_min: 0.35
+    fine_roi_x_max: 1.2
+    fine_roi_half_width: 0.35
+    fine_min_points: 15
+    fine_min_span: 0.4
+    fine_inlier_distance: 0.015
+    fine_inlier_ratio: 0.85
+    fine_max_rmse: 0.008
+    fine_target_distance: 1.00  # Base origin -> door; laser is 0.155 m ahead in current URDF.
+    fine_distance_tolerance: 0.01
+    fine_yaw_tolerance: 0.02
+    fine_yaw_stop_tolerance: 0.01
+    fine_max_distance_error: 0.08
+    fine_max_yaw_error: 0.12
+    fine_max_travel: 0.10       # Cumulative measured odom travel, including reversals.
+    fine_max_rotation: 0.15    # Cumulative measured odom rotation.
+    fine_max_linear_speed: 0.025
+    fine_max_angular_speed: 0.06
+    fine_linear_kp: 0.35
+    fine_linear_accel: 0.05
+    fine_timeout_sec: 25.0
+    # Full 360-degree observation required; reserve a circle plus the entire travel budget.
+    # Conservative deployment envelope; verify against the actual retracted robot.
+    fine_robot_radius: 0.355
+    fine_clearance_margin: 0.10
+    fine_max_beam_gap: 0.04
