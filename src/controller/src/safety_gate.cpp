@@ -35,7 +35,8 @@ ScanAssessment assess_scan(const SafetyConfig & config, const SafetyScan & scan)
     scan.angle_increment <= 0.0 || scan.angle_increment > config.max_beam_gap ||
     !std::isfinite(scan.range_min) || !std::isfinite(scan.range_max) ||
     scan.range_min < 0.0 || scan.range_max <= scan.range_min ||
-    scan.range_max < config.release_distance || !std::isfinite(scan.scan_yaw))
+    scan.range_max < config.release_distance || !std::isfinite(scan.scan_yaw) ||
+    !std::isfinite(scan.scan_roll) || !std::isfinite(scan.scan_pitch))
   {
     return result;
   }
@@ -48,10 +49,20 @@ ScanAssessment assess_scan(const SafetyConfig & config, const SafetyScan & scan)
   {
     return result;
   }
+  const double cr = std::cos(scan.scan_roll), sr = std::sin(scan.scan_roll);
+  const double cp = std::cos(scan.scan_pitch), sp = std::sin(scan.scan_pitch);
+  const double cy = std::cos(scan.scan_yaw), sy = std::sin(scan.scan_yaw);
   std::vector<double> angles;
   for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
-    const double angle = std::remainder(
-      scan.angle_min + static_cast<double>(i) * scan.angle_increment + scan.scan_yaw, 2.0 * kPi);
+    const double scan_angle = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
+    // Rotate the ray, not its endpoint: ranges remain measured from the LiDAR.
+    // An inverted scanner reverses angular handedness even when yaw is zero.
+    const double x = cp * std::cos(scan_angle) + sp * sr * std::sin(scan_angle);
+    const double y = cr * std::sin(scan_angle);
+    if (std::hypot(x, y) < 1e-12) {
+      return ScanAssessment{};  // A vertical ray has no usable planar direction.
+    }
+    const double angle = std::atan2(sy * x + cy * y, cy * x - sy * y);
     if (std::abs(angle) > config.forward_sector_half_angle) {
       continue;
     }

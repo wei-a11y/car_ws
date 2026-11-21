@@ -48,6 +48,15 @@ public:
     clock_timeout_ = parameter<double>("clock_timeout_sec");
     future_tolerance_ = parameter<double>("future_tolerance_sec");
     tf_timeout_ = parameter<double>("tf_timeout_sec");
+    rcl_interfaces::msg::ParameterDescriptor plane_descriptor;
+    plane_descriptor.read_only = true;
+    scan_plane_tolerance_ = declare_parameter<double>(
+      "scan_plane_tolerance_rad", 0.002, plane_descriptor);
+    if (!std::isfinite(scan_plane_tolerance_) || scan_plane_tolerance_ <= 0.0 ||
+      scan_plane_tolerance_ >= std::acos(0.0))
+    {
+      throw std::invalid_argument("Scan plane tolerance must be between zero and pi/2");
+    }
     v_max_ = parameter<double>("v_max");
     w_max_ = parameter<double>("w_max");
     max_accel_v_ = parameter<double>("max_linear_accel");
@@ -199,7 +208,7 @@ private:
       reject_scan("SCAN_TIMEOUT");
       return;
     }
-    double yaw;
+    double roll, pitch, yaw;
     try {
       const auto transform = buffer_->lookupTransform(
         base_, scan_frame_, stamp, rclcpp::Duration::from_seconds(tf_timeout_));
@@ -207,18 +216,21 @@ private:
       const auto & t = transform.transform.translation;
       const double norm = std::hypot(std::hypot(q.x, q.y), std::hypot(q.z, q.w));
       constexpr double kQuaternionTolerance = 1e-6;
-      constexpr double kPlanarTolerance = 1e-3;
       if (!std::isfinite(norm) || std::abs(norm - 1.0) > kQuaternionTolerance) {
         reject_scan("TF_INVALID");
         return;
       }
-      double roll, pitch;
       tf2::Quaternion rotation;
       tf2::fromMsg(q, rotation);
-      tf2::Matrix3x3(rotation).getRPY(roll, pitch, yaw);
+      const tf2::Matrix3x3 matrix(rotation);
+      matrix.getRPY(roll, pitch, yaw);
+      // The plane normal may point up or down. Its tilt, rather than Euler
+      // roll near zero, determines whether this is a horizontal 2D scanner.
+      const double tilt = std::atan2(
+        std::hypot(matrix[0][2], matrix[1][2]), std::abs(matrix[2][2]));
       if (!std::isfinite(t.x) || !std::isfinite(t.y) || !std::isfinite(t.z) ||
         !std::isfinite(roll) || !std::isfinite(pitch) || !std::isfinite(yaw) ||
-        std::abs(roll) > kPlanarTolerance || std::abs(pitch) > kPlanarTolerance)
+        !std::isfinite(tilt) || tilt > scan_plane_tolerance_)
       {
         reject_scan("TF_INVALID");
         return;
@@ -230,7 +242,7 @@ private:
     const auto assessment = gate_->update(
       {
         message.angle_min, message.angle_max, message.angle_increment,
-        message.range_min, message.range_max, yaw, message.ranges});
+        message.range_min, message.range_max, yaw, message.ranges, roll, pitch});
     if (!assessment.valid) {
       reject_scan("SCAN_INVALID");
       return;
@@ -307,6 +319,7 @@ private:
   std::string base_, scan_frame_, last_status_;
   std::string raw_error_ = "WAIT_RAW", scan_error_ = "WAIT_SCAN";
   double period_, raw_timeout_, scan_timeout_, clock_timeout_, future_tolerance_, tf_timeout_;
+  double scan_plane_tolerance_;
   double v_max_, w_max_;
   Steady::time_point raw_received_, scan_received_, last_clock_progress_;
   std::optional<rclcpp::Time> raw_time_, scan_time_, last_ros_time_;

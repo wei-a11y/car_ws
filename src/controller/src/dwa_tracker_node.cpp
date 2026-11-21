@@ -19,6 +19,7 @@
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "rcl_interfaces/msg/parameter_descriptor.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "tf2/utils.h"
@@ -70,7 +71,11 @@ public:
     clock_timeout_ = declare_parameter<double>("clock_timeout_sec", 0.30);
     scan_topic_ = declare_parameter<std::string>("scan_topic", "/scan");
     scan_timeout_ = declare_parameter<double>("scan_timeout_sec", 0.30);
-    scans_ = std::make_unique<ScanObstacles>(frame_);
+    rcl_interfaces::msg::ParameterDescriptor scan_filter_descriptor;
+    scan_filter_descriptor.read_only = true;
+    const double scan_ignore_radius = declare_parameter<double>(
+      "scan_ignore_radius", 0.0, scan_filter_descriptor);
+    scans_ = std::make_unique<ScanObstacles>(frame_, scan_ignore_radius);
     if (!std::isfinite(control_period) || control_period <= 0.0 ||
       !std::isfinite(tf_timeout_sec_) || tf_timeout_sec_ < 0.0 ||
       tf_timeout_sec_ >= control_period || !std::isfinite(goal_tolerance_) ||
@@ -311,7 +316,8 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "DWA controller started: "
-      "path=/plan grid=/plan/inflated_grid raw_cmd=/cmd_vel_raw");
+      "path=/plan grid=/plan/inflated_grid raw_cmd=/cmd_vel_raw "
+      "scan_ignore_radius=%.3f m from LiDAR", scan_ignore_radius);
   }
 
 private:
@@ -763,10 +769,8 @@ private:
       obstacle_pub_->publish(debug);
       tracker_->set_obstacles(scans_->points());
     }
-    if (!scans_->fresh(ros_time, scan_timeout_, future_tolerance_)) {
-      publish_stop("SCAN_UNAVAILABLE_OR_TIMEOUT");
-      return;
-    }
+
+    
     if (!odom_valid_ || !fresh(odom_stamp_, odom_timeout_) ||
       std::chrono::duration<double>(steady_time - odom_received_).count() > odom_timeout_)
     {

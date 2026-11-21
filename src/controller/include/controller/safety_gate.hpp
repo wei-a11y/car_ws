@@ -17,7 +17,8 @@ struct SafetyConfig
   bool allow_positive_infinity;
 };
 
-// Angles are scan-frame angles; scan_yaw rotates ray directions into base_frame.
+// Angles are scan-frame angles; Rz(yaw) Ry(pitch) Rx(roll) rotates ray directions
+// into base_frame. The ROS wrapper verifies a near-horizontal scan plane.
 // Distances remain ranges measured from the LiDAR origin, not bumper clearance.
 struct SafetyScan
 {
@@ -28,6 +29,8 @@ struct SafetyScan
   double range_max;
   double scan_yaw;
   std::vector<float> ranges;
+  double scan_roll = 0.0;
+  double scan_pitch = 0.0;
 };
 
 struct ScanAssessment

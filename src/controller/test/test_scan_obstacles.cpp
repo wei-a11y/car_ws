@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include "gtest/gtest.h"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 
@@ -115,5 +116,60 @@ TEST_F(ScanTest, AllNanOrInvalidMetadataDoesNotBecomeClearSpace)
   s->range_max = NAN;
   cache.receive(s);
   EXPECT_FALSE(refresh(11));
+}
+
+TEST_F(ScanTest, IgnoreRadiusUsesSensorRangeBeforeMapTransformAndIncludesBoundary)
+{
+  controller::ScanObstacles filtered{"map", 0.4};
+  tf(10, 5.0);
+  auto s = scan(10);
+  s->ranges = {0.19f, 0.399f, 0.4f, 0.4001f, 0.8f};
+  s->angle_max = (s->ranges.size() - 1) * s->angle_increment;
+  filtered.receive(s);
+  ASSERT_TRUE(filtered.refresh(buffer, rclcpp::Time(10, 0, RCL_ROS_TIME), 0.3, 0.02));
+  ASSERT_EQ(filtered.points().size(), 2u);
+  EXPECT_NEAR(std::hypot(filtered.points()[0].x - 5.0, filtered.points()[0].y), 0.4001, 1e-6);
+  EXPECT_NEAR(std::hypot(filtered.points()[1].x - 5.0, filtered.points()[1].y), 0.8, 1e-6);
+  EXPECT_FLOAT_EQ(s->ranges[0], 0.19f);  // The raw scan is not rewritten.
+}
+
+TEST_F(ScanTest, FilteredReturnsClearOldPointsButDoNotDisableScanWatchdog)
+{
+  controller::ScanObstacles filtered{"map", 0.4};
+  tf(10, 0.0);
+  filtered.receive(scan(10));
+  ASSERT_TRUE(filtered.refresh(buffer, rclcpp::Time(10, 0, RCL_ROS_TIME), 0.3, 0.02));
+  ASSERT_EQ(filtered.points().size(), 1u);
+  tf(11, 0.0);
+  auto s = scan(11);
+  s->ranges = {0.2f, 0.4f};
+  s->angle_max = s->angle_increment;
+  filtered.receive(s);
+  ASSERT_TRUE(filtered.refresh(buffer, rclcpp::Time(11, 0, RCL_ROS_TIME), 0.3, 0.02));
+  EXPECT_TRUE(filtered.points().empty());
+  EXPECT_TRUE(filtered.fresh(rclcpp::Time(11, 0, RCL_ROS_TIME), 0.3, 0.02));
+  EXPECT_FALSE(filtered.fresh(rclcpp::Time(11, 400000000, RCL_ROS_TIME), 0.3, 0.02));
+  tf(12, 0.0);
+  s = scan(12);
+  s->ranges = {NAN};
+  filtered.receive(s);
+  EXPECT_FALSE(filtered.refresh(buffer, rclcpp::Time(12, 0, RCL_ROS_TIME), 0.3, 0.02));
+  EXPECT_EQ(filtered.stamp().sec, 11);
+}
+
+TEST_F(ScanTest, IgnoreRadiusCannotHideEntireSensorRange)
+{
+  controller::ScanObstacles filtered{"map", 10.0};
+  tf(10, 0.0);
+  filtered.receive(scan(10));
+  EXPECT_FALSE(filtered.refresh(buffer, rclcpp::Time(10, 0, RCL_ROS_TIME), 0.3, 0.02));
+  EXPECT_FALSE(filtered.fresh(rclcpp::Time(10, 0, RCL_ROS_TIME), 0.3, 0.02));
+}
+
+TEST(ScanObstacles, InvalidIgnoreRadiusRejected)
+{
+  EXPECT_THROW((controller::ScanObstacles{"map", -0.1}), std::invalid_argument);
+  EXPECT_THROW((controller::ScanObstacles{"map", NAN}), std::invalid_argument);
+  EXPECT_THROW((controller::ScanObstacles{"map", INFINITY}), std::invalid_argument);
 }
 }  // namespace

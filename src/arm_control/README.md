@@ -1,4 +1,6 @@
-# 真实小车 + RViz 虚拟机械臂
+# SO101 MoveIt 联动与显式 Mock 测试
+
+当前默认入口与操作见 [MoveIt联动说明](../../docs/so101_moveit_linkage.md)。以下旧模型章节仅用于显式Mock测试。
 
 此入口提供模型、Mock 关节控制、关节反馈、单关节测试和固定抓取程序。
 task 联动通过独立抓取服务调用同一个已验证的固定抓取程序，不依赖 Gazebo、
@@ -26,7 +28,7 @@ source /opt/ros/humble/setup.bash
 source install/setup.bash
 colcon build --packages-select car_description arm_control task
 source install/setup.bash
-ros2 launch arm_control virtual_arm_navigation.launch.py
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_backend:=mock arm_task:=align
 ```
 
 该命令**替代** `ros2 launch bringup navigation.launch.py`，不要两者同时运行。
@@ -34,7 +36,7 @@ ros2 launch arm_control virtual_arm_navigation.launch.py
 原导航参数仍由其 launch 声明，例如：
 
 ```bash
-ros2 launch arm_control virtual_arm_navigation.launch.py \
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_backend:=mock arm_task:=align \
   controller_type:=dwa map_yaml:=/absolute/path/to/room.yaml
 ```
 
@@ -246,3 +248,11 @@ colcon test-result --test-result-base build/arm_control --verbose
 ROS 集成测试使用隔离 ROS_DOMAIN_ID，只启动 Mock、JSP 和 RSP；
 覆盖七个可控关节、唯一发布者、TF 角度/平移、底盘 TF 改变后机械臂随动，
 以及非法/轮关节指令拒绝。不会启动真实导航或底盘驱动。
+
+## SO101 MoveIt 控制后端（当前默认）
+
+当前联合入口默认 `arm_backend:=so101 arm_task:=open_door`。它只调用已有 `/so101_moveit_door`，等待新 PLANNED 后才 start，最终实际完成才返回成功。原 HOME/RETRACT 固定角度后端不再用于默认实机链路。
+
+完整启动、接口对应、失败/取消、TF边界与测试记录见 [MoveIt联动说明](../../docs/so101_moveit_linkage.md)。
+
+旧 Mock 的 align/fixed_grasp/open_door 测试仍保留，但必须显式选择 `arm_backend:=mock`，不会与SO101分支同时启动。上文是旧Mock功能说明，不能直接当作SO101实机配置。

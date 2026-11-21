@@ -1,0 +1,12 @@
+# SO101 task orchestration budget only; does not retime any arm trajectory.
+# Includes the MoveIt planning handshake, execution, RETURN and CLOSE.
+# Bridge uses one 260 s operation budget; this 280 s task budget retains stop grace.
+nav_grasp_task:
+  ros__parameters:
+    grasp_service: /arm/open_door_coordinated
+    motion_pause_enabled: true
+    resume_base_samples: 3
+    # Permitted pose drift relative to the base pose captured at arm start.
+    resume_base_position_tolerance: 0.02  # m
+    resume_base_heading_tolerance: 0.03   # rad
+    grasp_timeout_sec: 280.0

@@ -27,12 +27,15 @@ wrapper 负责输入有效性、时间、TF、Twist 和发布；此层仅放行�
 
 ## 方向、距离与 hysteresis
 
-仓库 `laser_joint` 的固定 yaw 是 **3.14 rad**，位置是
+当前仓库 `laser_joint` 的固定 roll 是 **3.14 rad**（倒装），位置是
 `base_link` 中 `(0.155, 0, 0.1855) m`；`base_link` 又比 `base_footprint` 高 0.097 m。
 不能以 LaserScan 的零角度直接当作机器人前向。
-节点从真实 TF 提取平面 yaw，将每条射线方向变换到 `base_frame`。
+节点使用真实 TF 的完整旋转，将每条射线方向变换到 `base_frame` 后取 XY 方位角；
+倒装导致的扫描角度方向反转也参与计算。
 扇区以底盘 +x 为中心，默认半角 `0.785398... rad`（±45°）。
-不在源码中猜测或硬编码上述外参；缺失 TF、非平面姿态或非单位四元数都停止。
+不在源码中猜测或硬编码上述外参。扫描面法线可以向上或向下；它与底盘竖直轴的
+夹角必须不超过 `scan_plane_tolerance_rad`，默认 `0.002 rad`，包含现有 roll=3.14
+相对 π 的舍入误差。缺失 TF、超出容差的扫描面倾斜或非单位四元数都停止。
 
 距离是 **LiDAR 原点沿射线的 range**，不是机器人中心距离，也不是车体外沿净空。
 扇区使用变换后的射线方向，未把障碍物坐标改成底盘原点的方位角。
@@ -99,7 +102,7 @@ colcon test-result --test-result-base build/phase7_safety_gate --verbose
 git diff --check
 ```
 
-测试覆盖仓库实际雷达 yaw、前后扇区、阈值与 hysteresis、Scan 空/坏/缺失，
+测试覆盖正装、倒装、非零 yaw 和 roll=3.14 的扫描方向，倾斜拒绝，前后扇区、阈值与 hysteresis、Scan 空/坏/缺失，
 超时、TF 缺失、raw 错误/失联、+Inf 策略、禁用状态、暂停/跳变时钟，
 并回归已有 LQR / planning grid / A* / post-processing。
 ROS 测试使用独立 DDS domain，**且底盘输出 remap 到 `/gate_test/out`**；

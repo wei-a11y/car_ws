@@ -1,6 +1,12 @@
+# 当前默认：导航后执行现有 SO101 MoveIt 任务
+
+联合入口默认 `arm_backend:=so101 arm_task:=open_door`，复用原导航与停稳门控，等待 `/so101_moveit_door/check` 的新 PLANNED 后调用一次 start，再依据完整阶段及实际终态推进任务。执行/规划失败、超时或取消按原保护停车，不自动重试。详见 [MoveIt联动说明](../../docs/so101_moveit_linkage.md)。
+
+下文雷达精调和固定角度功能是保留的显式Mock测试，需选择 `arm_backend:=mock`；它们不再是默认实机动作链。
+
 # 基础取送货任务
 
-## 当前默认：雷达精调、停稳后触发 OPEN_DOOR Mock
+## 显式Mock：雷达精调、停稳后触发 OPEN_DOOR Mock
 
 默认 `arm_task:=align`，导航到 A 后，使用雷达实时估计前方平面的相对距离和角度，
 再低速精调。不需要提供门的地图坐标，也不做视觉或门身份识别；需要配置的
@@ -73,7 +79,7 @@ source /opt/ros/humble/setup.bash
 source install/setup.bash
 colcon build --packages-select car_description arm_control task
 source install/setup.bash
-ros2 launch arm_control virtual_arm_navigation.launch.py arm_task:=align controller_type:=dwa
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_backend:=mock arm_task:=align controller_type:=dwa
 ```
 
 真实底盘和雷达仍用原启动方式；结束旧导航/task 后再启动此组合入口。
@@ -99,7 +105,7 @@ ros2 topic echo /cmd_vel
 停稳后以 `ALIGN_SUCCESS` 结束，`trigger_count=0`：
 
 ```bash
-ros2 launch arm_control virtual_arm_navigation.launch.py \
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_backend:=mock \
   arm_task:=align open_door_after_align:=false
 ```
 
@@ -144,7 +150,7 @@ source /opt/ros/humble/setup.bash
 source /home/xinxinzi/cars_ws/car_ws/install/setup.bash
 colcon build --packages-select arm_control task
 source /home/xinxinzi/cars_ws/car_ws/install/setup.bash
-ros2 launch arm_control virtual_arm_navigation.launch.py arm_task:=open_door controller_type:=dwa
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_backend:=mock arm_task:=open_door controller_type:=dwa
 ```
 
 完成原有 RViz 初始定位，另一终端加载相同环境后直接发 A（不需要 start）：
@@ -248,7 +254,7 @@ source install/setup.bash
 和抓取服务；如果 virtual 指向这个入口，无需更改快捷命令：
 
 ```bash
-ros2 launch arm_control virtual_arm_navigation.launch.py arm_task:=fixed_grasp
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_backend:=mock arm_task:=fixed_grasp
 ```
 
 启动时不会自动移动。完成定位后，直接运行原来的 run targeta（对应下面的
@@ -307,7 +313,7 @@ in-flight 状态，不自动续跑。原固定抓取程序和动作 YAML 没有�
 可指定源码抓取配置或 task 参数：
 
 ```bash
-ros2 launch arm_control virtual_arm_navigation.launch.py \
+ros2 launch arm_control virtual_arm_navigation.launch.py arm_backend:=mock \
   arm_task:=fixed_grasp \
   grasp_config:="$PWD/src/arm_control/config/fixed_grasp.yaml" \
   params_file:="$PWD/src/task/config/nav_grasp.yaml"
@@ -425,3 +431,9 @@ export XML_CATALOG_FILES="$PWD/src/task/.colcon/xml_catalog.xml"
 ```
 
 该 catalog 和 schema 只在忽略的构建目录中，未修改任何 package.xml 的 schema 地址。完整失败详情保留在 `src/task/.colcon/build/{controller,plan}/Testing/Temporary/LastTest.log`。
+
+## SO101 MoveIt通信后端
+
+当前使用 `/so101_moveit_door`，不再调用旧固定姿态 `/so101_door_demo`。`/arm/open_door` 和 `/arm/cancel_open_door` 保留原契约；新增 `/task/nav_grasp/cancel` 复用原零速接管和机械臂取消，等待新静止里程计与机械臂终态才接下一轮。task核心导航/门控算法与数值参数未改，桥接层适配规划握手、新阶段、等待停稳和取消终态。
+
+部署、预算、TF和验证边界统一见 [MoveIt联动说明](../../docs/so101_moveit_linkage.md)。

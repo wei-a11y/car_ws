@@ -8,7 +8,7 @@ import subprocess
 import time
 
 from builtin_interfaces.msg import Time
-from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
+from geometry_msgs.msg import PoseArray, PoseStamped, TransformStamped, Twist
 from std_msgs.msg import String
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from sensor_msgs.msg import LaserScan
@@ -46,7 +46,7 @@ def node():
 
 
 @contextmanager
-def running():
+def running(*overrides):
     # Remap every input/output, including TF; never command a real robot.
     args = [os.environ['DWA_EXECUTABLE'], '--ros-args', '--params-file',
             os.environ['DWA_CONFIG'], '-p', 'use_sim_time:=false',
@@ -55,6 +55,7 @@ def running():
                   '/cmd_vel_raw', '/tf', '/tf_static', '/scan',
                   '/controller/dwa/obstacles', '/controller/dwa/status']:
         args += ['-r', topic + ':=/dwa_test' + topic]
+    args += list(overrides)
     process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         yield process
@@ -78,6 +79,7 @@ class Harness:
         self.emit_odom = True
         self.emit_tf = True
         self.emit_scan = True
+        self.scan_ranges = [float('inf')] * 3
         self.scan_frame = 'base_footprint'
         self.stamp_offset_ns = 0
         self.child = 'base_footprint'
@@ -150,7 +152,7 @@ class Harness:
             scan.angle_increment = 1.0
             scan.range_min = 0.1
             scan.range_max = 8.0
-            scan.ranges = [float('inf')] * 3
+            scan.ranges = list(self.scan_ranges)
             self.scan_pub.publish(scan)
 
     def moving(self):
@@ -159,6 +161,23 @@ class Harness:
     def stopped(self):
         spin_until(self.node, lambda: bool(self.outputs) and
                    self.outputs[-1].linear.x == 0.0 and self.outputs[-1].angular.z == 0.0)
+
+
+@pytest.mark.parametrize('ignore_radius, expected_points', [(None, 1), (0.0, 2)])
+def test_sensor_centered_ignore_radius_and_disable_override(node, ignore_radius, expected_points):
+    overrides = () if ignore_radius is None else ('-p', f'scan_ignore_radius:={ignore_radius}')
+    with running(*overrides):
+        h = Harness(node)
+        clouds = []
+        node.create_subscription(PoseArray, '/dwa_test/controller/dwa/obstacles',
+                                 clouds.append, 1)
+        h.scan_ranges = [0.19, float('inf'), 0.6]
+        spin_until(node, lambda: bool(clouds) and len(clouds[-1].poses) == expected_points)
+        distances = sorted(math.hypot(p.position.x, p.position.y) for p in clouds[-1].poses)
+        assert distances[-1] == pytest.approx(0.6)
+        if ignore_radius == 0.0:
+            assert distances[0] == pytest.approx(0.19)
+        assert h.scan_ranges[0] == 0.19
 
 
 def test_odom_timeout_stops_and_recovers(node):

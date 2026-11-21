@@ -1,0 +1,11 @@
+so101_open_door_server:
+  ros__parameters:
+    use_sim_time: false
+    so101_node: /so101_moveit_door
+    expected_config_file: /home/xinxinzi/armstudy/so101_workespace/src/so101-ros-ai-humble/so101_door_demo/config/target_real_5A68011875.yaml
+    follower_namespace: follower
+    rpc_timeout_sec: 5.0
+    execution_timeout_sec: 260.0
+    stop_timeout_sec: 8.0
+    graph_timeout_sec: 3.0
+    planning_timeout_sec: 120.0

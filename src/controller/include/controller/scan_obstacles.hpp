@@ -20,8 +20,7 @@ class ScanObstacles
 {
 public:
   using Steady = std::chrono::steady_clock;
-  explicit ScanObstacles(std::string frame)
-  : frame_(std::move(frame)) {}
+  explicit ScanObstacles(std::string frame, double ignore_radius = 0.0);
   void receive(sensor_msgs::msg::LaserScan::ConstSharedPtr scan);
   bool refresh(
     tf2_ros::Buffer & buffer, const rclcpp::Time & now,
@@ -33,6 +32,7 @@ public:
 
 private:
   std::string frame_;
+  double ignore_radius_;
   sensor_msgs::msg::LaserScan::ConstSharedPtr pending_;
   Steady::time_point pending_received_, received_;
   builtin_interfaces::msg::Time stamp_;

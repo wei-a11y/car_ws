@@ -17,7 +17,7 @@ controller::SafetyConfig config()
 
 controller::SafetyScan scan(float range = 8.0F)
 {
-  // Actual repository geometry: laser_joint yaw=3.14, sensor angles .349..5.934.
+  // Synthetic yaw-only mounting with a partial scan; retain legacy coverage.
   return {0.349, 5.934, (5.934 - 0.349) / 359.0, 0.12, 8.0, 3.14,
     std::vector<float>(360, range)};
 }
@@ -50,6 +50,42 @@ TEST(SafetyGate, StartupAndHysteresis)
   EXPECT_TRUE(gate.blocked());
   gate.update(scan(0.70F));
   EXPECT_FALSE(gate.blocked());
+}
+
+TEST(SafetyGate, InvertedScannerRotatesRaysAndPreservesFrontRearClassification)
+{
+  const double pi = std::acos(-1.0);
+  controller::SafetyScan message{
+    -pi, pi, pi / 180.0, 0.12, 8.0, pi / 2.0,
+    std::vector<float>(361, 8.0F), pi, 0.0};
+  controller::SafetyGate gate(config());
+  // With yaw=pi/2 and roll=pi, scan angle -pi/2 faces the rear.
+  message.ranges[90] = std::numeric_limits<float>::quiet_NaN();
+  ASSERT_TRUE(gate.update(message).valid);
+  EXPECT_FALSE(gate.blocked());
+  // Scan angle +pi/2 faces forward; yaw-only conversion would miss it.
+  message.ranges[270] = 0.4F;
+  EXPECT_NEAR(gate.update(message).minimum_range, 0.4, 1e-6);
+  EXPECT_TRUE(gate.blocked());
+  message.ranges[270] = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_FALSE(gate.update(message).valid);
+  EXPECT_TRUE(gate.blocked());
+}
+
+TEST(SafetyGate, RoundedInvertedRollAndNonfiniteOrientation)
+{
+  const double pi = std::acos(-1.0);
+  controller::SafetyScan message{
+    -pi, pi, pi / 180.0, 0.12, 8.0, 0.0,
+    std::vector<float>(361, 8.0F), 3.14, 0.0};
+  ASSERT_TRUE(controller::assess_scan(config(), message).valid);
+  message.ranges[180] = 0.4F;
+  EXPECT_NEAR(controller::assess_scan(config(), message).minimum_range, 0.4, 1e-6);
+  message.scan_roll = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(controller::assess_scan(config(), message).valid);
+  message.scan_roll = 3.14;
+  message.scan_pitch = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(controller::assess_scan(config(), message).valid);
 }
 
 TEST(SafetyGate, ExternalTimeoutRequiresReleaseAgain)

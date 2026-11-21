@@ -11,6 +11,7 @@ nav_grasp_task:
     controller_status_topic: /controller/dwa/status
     odom_topic: /odom
     start_service: /task/nav_grasp/start
+    cancel_task_service: /task/nav_grasp/cancel
     status_topic: /task/nav_grasp/status
     grasp_service: /arm/fixed_grasp
     cancel_service: /arm/cancel_fixed_grasp

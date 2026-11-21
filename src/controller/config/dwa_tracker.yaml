@@ -29,6 +29,10 @@ dwa_controller:
     clock_timeout_sec: 0.30
     scan_topic: /scan
     scan_timeout_sec: 0.30
+    # DWA only: omit valid returns <= this distance from the LiDAR origin.
+    # Operator-selected 40 cm blind zone; 0.0 disables. Restart after changes.
+    # Raw /scan and Safety Gate are not filtered by this setting.
+    scan_ignore_radius: 0.40
 
     # ==============================
     # 到点判定

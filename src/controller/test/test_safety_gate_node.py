@@ -85,11 +85,14 @@ def zero(message):
 
 
 class Harness:
-    def __init__(self, node, tf=True, simulated_clock=False):
+    def __init__(self, node, tf=True, simulated_clock=False, rpy=(0.0, 0.0, 3.14),
+                 full_scan=False):
         self.node = node
         self.outputs, self.statuses, self.distances = [], [], []
         self.emit_scan, self.emit_raw = True, True
         self.range = 8.0
+        self.ranges = None
+        self.full_scan = full_scan
         self.scan_frame = 'laser_link'
         self.stamp_offset = 0
         self.raw = Twist()
@@ -113,8 +116,14 @@ class Harness:
             transform.child_frame_id = 'laser_link'
             transform.transform.translation.x = 0.155
             transform.transform.translation.z = 0.2835
-            transform.transform.rotation.z = math.sin(3.14 / 2.0)
-            transform.transform.rotation.w = math.cos(3.14 / 2.0)
+            roll, pitch, yaw = rpy
+            cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+            cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+            cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+            transform.transform.rotation.x = sr * cp * cy - cr * sp * sy
+            transform.transform.rotation.y = cr * sp * cy + sr * cp * sy
+            transform.transform.rotation.z = cr * cp * sy - sr * sp * cy
+            transform.transform.rotation.w = cr * cp * cy + sr * sp * sy
             self.static_tf.sendTransform(transform)
         self.timer = node.create_timer(0.03, self.tick)
         spin_until(node, lambda: self.raw_pub.get_subscription_count() > 0 and
@@ -136,10 +145,12 @@ class Harness:
             scan = LaserScan()
             scan.header.frame_id = self.scan_frame
             scan.header.stamp = Time(sec=stamp.sec + self.stamp_offset, nanosec=stamp.nanosec)
-            scan.angle_min, scan.angle_max = 0.349, 5.934
-            scan.angle_increment = (scan.angle_max - scan.angle_min) / 359
+            scan.angle_min, scan.angle_max = (
+                (-math.pi, math.pi) if self.full_scan else (0.349, 5.934))
+            count = 361 if self.full_scan else 360
+            scan.angle_increment = (scan.angle_max - scan.angle_min) / (count - 1)
             scan.range_min, scan.range_max = 0.12, 8.0
-            scan.ranges = [float(self.range)] * 360
+            scan.ranges = self.ranges if self.ranges is not None else [float(self.range)] * count
             self.scan_pub.publish(scan)
 
     def wait(self, code, moving=False):
@@ -183,6 +194,49 @@ def test_scan_and_raw_timeout_and_recovery(node):
         h.wait('RAW_TIMEOUT')
         h.emit_raw = True
         h.wait('CLEAR', moving=True)
+
+
+@pytest.mark.parametrize('rpy, forward_angle', [
+    ((3.14, 0.0, 0.0), 0.0),
+    ((math.pi, 0.0, math.pi / 2), math.pi / 2),
+    ((0.0, math.pi, 0.0), math.pi),
+    ((0.0, 0.0, 0.7), -0.7),
+])
+def test_mount_rotation_front_rear_stop_and_release(node, rpy, forward_angle):
+    with running(command()):
+        h = Harness(node, rpy=rpy, full_scan=True)
+        h.wait('CLEAR', moving=True)
+        front = round((forward_angle + math.pi) / (math.pi / 180)) % 360
+        rear = (front + 180) % 360
+        h.ranges = [8.0] * 361
+        h.ranges[rear] = 0.4
+        # Endpoints describe the same direction in this full-circle scan.
+        h.ranges[360] = h.ranges[0]
+        settle(node)
+        h.wait('CLEAR', moving=True)
+        h.ranges[front] = 0.4
+        h.ranges[360] = h.ranges[0]
+        h.wait('OBSTACLE_STOP')
+        h.ranges[front] = float('nan')
+        h.ranges[360] = h.ranges[0]
+        h.wait('SCAN_INVALID')
+        h.ranges[front] = 0.6
+        h.ranges[360] = h.ranges[0]
+        h.wait('OBSTACLE_STOP')
+        h.ranges[front] = 0.7
+        h.ranges[360] = h.ranges[0]
+        h.wait('CLEAR', moving=True)
+
+
+@pytest.mark.parametrize('rpy', [
+    (0.01, 0.0, 0.0), (math.pi - 0.01, 0.0, 0.0), (0.0, 0.01, 0.0),
+])
+def test_tilted_scan_plane_still_fails_closed(node, rpy):
+    with running(command()):
+        h = Harness(node, rpy=rpy, full_scan=True)
+        h.wait('TF_INVALID')
+        settle(node)
+        assert all(zero(message) for message in h.outputs)
 
 
 @pytest.mark.parametrize('bad_range', [float('nan'), float('-inf'), 0.1, 8.1])
@@ -268,7 +322,8 @@ def test_paused_clock_and_clock_reset_stop(node):
 
 
 @pytest.mark.parametrize('override', [
-    'stop_distance:=0.7', 'max_beam_gap:=0.0', 'scan_timeout_sec:=0.01', 'v_max:=-1.0'])
+    'stop_distance:=0.7', 'max_beam_gap:=0.0', 'scan_timeout_sec:=0.01', 'v_max:=-1.0',
+    'scan_plane_tolerance_rad:=0.0', 'scan_plane_tolerance_rad:=1.6'])
 def test_invalid_parameters_rejected(override):
     process = subprocess.run(command('-p', override), stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, timeout=10.0)

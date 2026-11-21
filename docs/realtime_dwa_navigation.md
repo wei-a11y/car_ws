@@ -23,7 +23,7 @@ A* 已经把非零 Goal 时间戳原样保存在 Path header，本轮直接利�
 
 ## 核心逻辑
 
-1. scan 使用 SensorData QoS、depth=1。程序只保留一个最新待转换消息和一份最新有效快照。按原始采样时间非阻塞查询 TF，TF 晚到则重试；没有 latest-TF 替代。完整三维变换后取 XY，不过滤所谓自身回波。
+1. scan 使用 SensorData QoS、depth=1。程序只保留一个最新待转换消息和一份最新有效快照。按原始采样时间非阻塞查询 TF，TF 晚到则重试；没有 latest-TF 替代。按 `scan_ignore_radius` 在雷达原点处过滤近回波，再经完整三维变换取 XY。
 2. 有限量程点只接受闭区间 `[range_min, range_max]`。NaN、负 Inf、越界值不生成障碍点；正 Inf 按无回波处理。全 NaN/全无效帧不能作为空闲空间。非法元数据拒绝更新。重复和倒序时间戳不续期。Safety Gate 对前方扇区的无效数据仍执行原有更严格的拒绝规则。
 3. 有效快照同时受采样时间和原始接收时刻的 steady-clock watchdog 约束。新消息缺 TF 不清空有效快照，重试成功也不把接收时刻改成重试时刻。真正超过 `scan_timeout_sec=0.30` 即输出全零；odom、位姿 TF、时钟和控制周期故障继续停车。
 4. 实时点硬碰撞半径为 `robot_radius + safety_margin = 0.355 + 0.02 m`。每条候选轨迹检查起点、整个预测区间、区间之间的扫掠，以及预测后的制动过程。按区间平均速度积分；圆弧与弦之间用几何误差界覆盖。该误差界是扫掠检测的一部分，不是 latency_margin 或安全半径自适应。
@@ -37,6 +37,18 @@ A* 已经把非零 Goal 时间戳原样保存在 Path header，本轮直接利�
 调试输出：`/controller/dwa/obstacles` 为 `geometry_msgs/PoseArray`，保留 scan 时间戳、frame 为 `planning_frame`；`/controller/dwa/status` 为 `std_msgs/String`。
 常见状态为 `READY`、`WAIT_PATH`、`SCAN_UNAVAILABLE_OR_TIMEOUT`、`TF_UNAVAILABLE_OR_STALE`、`NO_VALID_TRAJECTORY`、`GOAL_REACHED`。
 无可用局部运动时输出零，后续有效输入到来后重新计算；没有加入 STOP/WAIT_CLEAR 状态机或自动 A* 重规划。
+
+## 雷达近距离回波过滤
+
+按操作者要求，`config/dwa_tracker.yaml` 设置 `scan_ignore_radius: 0.40`，DWA 忽略
+原始量程小于等于 0.40 m 的有效回波。距离从雷达原点计算，不是从车中心计算；
+过滤后的点显示在 `/controller/dwa/obstacles`。该参数启动时只读，修改后需要重启 DWA；
+设为 `0.0` 可关闭过滤。代码未加载部署 YAML 时默认关闭过滤。
+
+该范围是明确选择的 DWA 近距离盲区，不代表其中只有自身回波。原始 `/scan`、AMCL
+及 Safety Gate 的扫描输入不变；车体半径、静态地图碰撞检查和扫描超时检查也不变。
+全部有效回波被过滤时会得到空障碍快照；全无效帧不会被当作空闲，失去新鲜扫描仍会停车。
+若设置的过滤半径覆盖传感器整个量程，该帧会被拒绝。
 
 ## 编译和测试
 

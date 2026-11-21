@@ -3,6 +3,7 @@
 #include "controller/scan_obstacles.hpp"
 
 #include <cmath>
+#include <stdexcept>
 #include <utility>
 #include "tf2/LinearMath/Transform.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
@@ -16,6 +17,14 @@ int64_t nanoseconds(const builtin_interfaces::msg::Time & stamp)
   return static_cast<int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
 }
 }  // namespace
+
+ScanObstacles::ScanObstacles(std::string frame, double ignore_radius)
+: frame_(std::move(frame)), ignore_radius_(ignore_radius)
+{
+  if (!std::isfinite(ignore_radius_) || ignore_radius_ < 0.0) {
+    throw std::invalid_argument("Scan ignore radius must be finite and nonnegative");
+  }
+}
 
 void ScanObstacles::receive(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
 {
@@ -62,6 +71,7 @@ bool ScanObstacles::refresh(
     !std::isfinite(scan.angle_max) || !std::isfinite(scan.angle_increment) ||
     scan.angle_increment <= 0.0 || !std::isfinite(scan.range_min) ||
     !std::isfinite(scan.range_max) || scan.range_min < 0.0 || scan.range_max <= scan.range_min ||
+    ignore_radius_ >= scan.range_max ||
     std::abs(
       scan.angle_min + (scan.ranges.size() - 1) * scan.angle_increment -
       scan.angle_max) > 1e-4)
@@ -102,6 +112,11 @@ bool ScanObstacles::refresh(
       continue;
     }
     usable = true;
+    // Apply the operator-selected radius at the LiDAR origin, before TF.
+    // Compare in LaserScan's float precision so the cutoff itself is included.
+    if (ignore_radius_ > 0.0 && range <= static_cast<float>(ignore_radius_)) {
+      continue;
+    }
     const double angle = scan.angle_min + i * scan.angle_increment;
     const auto point = transform * tf2::Vector3(
       range * std::cos(angle),

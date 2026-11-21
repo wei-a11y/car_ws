@@ -3,7 +3,7 @@
 <package format="3">
   <name>arm_control</name>
   <version>0.0.0</version>
-  <description>Virtual arm joint control and RViz integration for the real mobile base</description>
+  <description>SO101 MoveIt task adapter and explicit legacy mock arm tests</description>
   <maintainer email="ahatte@163.com">www</maintainer>
   <license>Apache-2.0</license>
 
@@ -20,6 +20,8 @@
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>action_msgs</exec_depend>
   <exec_depend>std_srvs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>car_description</exec_depend>
   <exec_depend>bringup</exec_depend>
   <exec_depend>controller_manager</exec_depend>

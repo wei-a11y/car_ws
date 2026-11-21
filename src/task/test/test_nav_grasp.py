@@ -17,7 +17,7 @@ from ament_index_python.packages import get_package_prefix
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from launch import LaunchContext
-from launch.actions import GroupAction, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch_ros.actions import Node as LaunchNode
 from nav_msgs.msg import Odometry, Path
 import pytest
@@ -326,31 +326,82 @@ def test_goal_selector_retries_route_once_and_new_invocation_starts_next_round(t
         assert len(peers.navigation_goals) == 2
 
 
-@pytest.mark.parametrize('operation', [None, 'open_door', 'fixed_grasp'])
-def test_virtual_launch_includes_one_task_and_one_grasp_server(operation):
+@pytest.mark.parametrize(('backend', 'operation'), [
+    ('mock', None), ('mock', 'open_door'), ('mock', 'fixed_grasp'),
+    ('so101', 'open_door'),
+])
+def test_virtual_launch_includes_one_task_and_one_grasp_server(backend, operation):
     virtual = runpy.run_path(str(ARM_SOURCE / 'launch/virtual_arm_navigation.launch.py'))
     actions = virtual['generate_launch_description']().entities
-    if operation is None:
-        operation = actions[0].default_value[0].text
-        assert operation == 'align'
-    # Navigation remains scoped to the existing JSP override; task stays outside it.
-    assert isinstance(actions[1], GroupAction)
+    declarations = {action.name: action for action in actions
+                    if isinstance(action, DeclareLaunchArgument)}
+    assert declarations['arm_backend'].default_value[0].text == 'so101'
+    assert declarations['arm_task'].default_value[0].text == 'open_door'
+    context = LaunchContext()
+    context.launch_configurations['arm_backend'] = backend
+    if backend == 'mock' and operation is None:
+        context.launch_configurations['arm_task'] = 'align'
+    if operation is not None:
+        context.launch_configurations['arm_task'] = operation
+    for declaration in declarations.values():
+        declaration.execute(context)
+    operation = context.launch_configurations['arm_task']
+    virtual['validate_backend'](context)
+
+    # Navigation remains scoped to one group; task stays outside it.
+    groups = [action for action in actions if isinstance(action, GroupAction)]
+    assert len(groups) == 1
     includes = [action for action in actions if isinstance(action, IncludeLaunchDescription)]
     assert len(includes) == 2
-    context = LaunchContext()
-    context.launch_configurations['arm_task'] = operation
     for include in includes:
         include.launch_description_source.get_launch_description(context)
-    assert 'virtual_arm.launch.py' in str(includes[0].launch_description_source.location)
+    virtual_include = next(include for include in includes
+                           if 'virtual_arm.launch.py' in
+                           str(include.launch_description_source.location))
+    assert virtual_include.condition.evaluate(context) == (backend == 'mock')
     filename = {'align': 'nav_align.launch.py', 'open_door': 'nav_open_door.launch.py',
                 'fixed_grasp': 'nav_grasp.launch.py'}[operation]
-    assert filename in str(includes[1].launch_description_source.location)
+    assert sum(filename in str(include.launch_description_source.location)
+               for include in includes) == 1
+
     task = runpy.run_path(str(TASK_SOURCE / 'launch' / filename))
-    nodes = [action for action in task['generate_launch_description']().entities
-             if isinstance(action, LaunchNode)]
+    parameters = {}
+
+    def capture_node(**kwargs):
+        node = LaunchNode(**kwargs)
+        parameters[node] = kwargs.get('parameters', [])
+        return node
+
+    # Inspect constructor inputs without executing any node or launch process.
+    task['generate_launch_description'].__globals__['Node'] = capture_node
+    task_actions = task['generate_launch_description']().entities
+    for action in task_actions:
+        if isinstance(action, DeclareLaunchArgument):
+            action.execute(context)
+    nodes = [action for action in task_actions if isinstance(action, LaunchNode)
+             and (action.condition is None or action.condition.evaluate(context))]
     assert len(nodes) == 2
-    assert {node.node_executable for node in nodes} == {
-        'fixed_grasp_server' if operation == 'fixed_grasp' else 'open_door_server', 'nav_grasp_task'}
+    server = ('so101_open_door_server' if backend == 'so101' else
+              'fixed_grasp_server' if operation == 'fixed_grasp' else 'open_door_server')
+    assert {node.node_executable for node in nodes} == {server, 'nav_grasp_task'}
+    task_node = next(node for node in nodes if node.node_executable == 'nav_grasp_task')
+    overlays = [FilePath(value) for value in parameters[task_node]
+                if isinstance(value, str) and value.endswith('nav_open_door_so101.yaml')]
+    assert len(overlays) == (1 if backend == 'so101' else 0)
+    if overlays:
+        params = yaml.safe_load(overlays[0].read_text())['nav_grasp_task']['ros__parameters']
+        assert params['grasp_service'] == '/arm/open_door_coordinated'
+        assert params['motion_pause_enabled'] is True
+        assert params['resume_base_samples'] == 3
+        assert params['grasp_timeout_sec'] == 280.0
+
+    for invalid_task, invalid_sim in [('align', 'false'), ('fixed_grasp', 'false'),
+                                      ('open_door', 'true')]:
+        invalid = LaunchContext()
+        invalid.launch_configurations.update(
+            arm_backend='so101', arm_task=invalid_task, start_sim=invalid_sim)
+        with pytest.raises(ValueError, match='SO101 requires'):
+            virtual['validate_backend'](invalid)
 
 
 @pytest.mark.parametrize('fault', [

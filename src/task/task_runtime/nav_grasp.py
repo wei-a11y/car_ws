@@ -39,6 +39,7 @@ class NavGraspTask(Node):
             planner_diagnostics_topic='/plan/diagnostics',
             controller_status_topic='/controller/dwa/status', odom_topic='/odom',
             start_service='/task/nav_grasp/start', status_topic='/task/nav_grasp/status',
+            cancel_task_service='/task/nav_grasp/cancel',
             grasp_service='/arm/fixed_grasp', cancel_service='/arm/cancel_fixed_grasp',
             operation_name='FIXED_GRASP', final_yaw_enabled=False, open_door_after_align=False,
             navigation_cmd_topic='/task/arrival/navigation_cmd', raw_cmd_topic='/cmd_vel_raw',
@@ -51,6 +52,9 @@ class NavGraspTask(Node):
             stop_hold_sec=0.5, goal_settle_sec=1.1, tf_max_age_sec=0.5,
             odom_max_age_sec=0.25, input_timeout_sec=1.0, future_tolerance_sec=0.05,
             planning_timeout_sec=10.0, navigation_timeout_sec=300.0,
+            motion_pause_enabled=False, arm_base_permission_topic='/arm/open_door/base_permission',
+            arm_status_topic='/so101_open_door_server/status', resume_base_samples=3,
+            resume_base_position_tolerance=0.02, resume_base_heading_tolerance=0.03,
             grasp_timeout_sec=70.0, tick_period_sec=0.05)
         defaults.update(ALIGN_DEFAULTS)
         self.p = {}
@@ -69,6 +73,9 @@ class NavGraspTask(Node):
         if self.resolve_topic_name(self.p['goal_topic']) == self.resolve_topic_name(
                 self.p['navigation_goal_topic']):
             raise ValueError('Goal request and navigation output topics must differ')
+        if self.p['motion_pause_enabled'] and (
+                not self.p['final_yaw_enabled'] or self.p['fine_align_enabled']):
+            raise ValueError('SO101 pause requires the coordinated final yaw controller')
         self.state, self.detail = 'WAIT_GOAL', 'Waiting for a fresh navigation goal request'
         self.accept_after_ros = self.get_clock().now().nanoseconds
         self.latest_request_stamp = 0
@@ -82,7 +89,14 @@ class NavGraspTask(Node):
         self.odom_received = 0.0
         self.controller_code, self.controller_received = '', 0.0
         self.trigger_count = 0
+        self.task_cancel_requested = False
+        self.task_cancel_wall = self.task_cancel_stamp = 0
         self.grasp_future = self.cancel_future = None
+        self.arm_phase = None
+        self.arm_paused_since = None
+        self.base_hold_pose = self.current_base_pose = None
+        self.base_resume_count = self.base_resume_stamp = 0
+        self.base_pause_reason = None
         self.grasp_result = None
         self.task_result = None
         self.last_ros = None
@@ -95,6 +109,7 @@ class NavGraspTask(Node):
         self.grasp_client = self.create_client(Trigger, self.p['grasp_service'])
         self.cancel_client = self.create_client(Trigger, self.p['cancel_service'])
         self.create_service(Trigger, self.p['start_service'], self.start)
+        self.create_service(Trigger, self.p['cancel_task_service'], self.cancel_task)
         self.create_subscription(PoseStamped, self.p['goal_topic'], self.on_goal, 10)
         self.create_subscription(Path, self.p['path_topic'], self.on_path, 10)
         self.create_subscription(DiagnosticArray, self.p['planner_diagnostics_topic'],
@@ -103,6 +118,11 @@ class NavGraspTask(Node):
                                  self.on_controller, latched)
         self.create_subscription(Odometry, self.p['odom_topic'], self.on_odom,
                                  qos_profile_sensor_data)
+        self.base_permission_pub = None
+        if self.p['motion_pause_enabled']:
+            self.base_permission_pub = self.create_publisher(
+                String, self.p['arm_base_permission_topic'], 1)
+            self.create_subscription(String, self.p['arm_status_topic'], self.on_arm_status, 10)
         self.timer = self.create_timer(self.p['tick_period_sec'], self.tick,
                                        clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.motion = FinalYaw(self) if self.p['final_yaw_enabled'] else None
@@ -110,13 +130,16 @@ class NavGraspTask(Node):
         self.publish_status()
 
     def publish_status(self):
-        data = json.dumps(dict(
+        status = dict(
             detail=self.detail, state=self.state, task_id=self.task_id,
             operation=self.p['operation_name'],
             goal_stamp_ns=self.goal_stamp, trigger_count=self.trigger_count,
             grasp_result=self.grasp_result,
             task_result=self.task_result,
-            grasp_in_flight=self.grasp_future is not None), ensure_ascii=False)
+            grasp_in_flight=self.grasp_future is not None)
+        if self.base_permission_pub is not None:
+            status.update(arm_phase=self.arm_phase, base_pause_reason=self.base_pause_reason)
+        data = json.dumps(status, ensure_ascii=False)
         if data != self.last_status:
             self.status_pub.publish(String(data=data))
             self.get_logger().info(data)
@@ -135,6 +158,40 @@ class NavGraspTask(Node):
         response.message = 'Already waiting for a goal; manual start is no longer required'
         return response
 
+    def cancel_task(self, request, response):
+        del request
+        if self.motion is None:
+            response.message = 'Whole-task cancel requires the coordinated velocity owner'
+            return response
+        if self.state == 'WAIT_GOAL' and self.grasp_future is None:
+            response.message = 'No active task'
+            return response
+        if not self.task_cancel_requested:
+            self.task_cancel_requested = True
+            self.task_cancel_wall = time.monotonic()
+            self.task_cancel_stamp = self.get_clock().now().nanoseconds
+            self.fail('TASK_CANCELLED: waiting for fresh base stop and arm terminal')
+        response.success = True
+        response.message = 'Cancellation requested; WAIT_GOAL requires confirmed base/arm stop'
+        return response
+
+    def cancelled_base_stopped(self):
+        # Reuse the original measured-velocity tolerances, without requiring
+        # arrival at the goal (a task may be cancelled midway through navigation).
+        msg = self.odom
+        if (msg is None or self.odom_received <= self.task_cancel_wall
+                or msg.header.frame_id != self.p['odom_frame']
+                or msg.child_frame_id != self.p['base_frame']
+                or stamp_ns(msg.header.stamp) <= self.task_cancel_stamp
+                or not self.fresh(msg.header.stamp, self.p['odom_max_age_sec'])
+                or time.monotonic() - self.odom_received > self.p['input_timeout_sec']):
+            return False
+        v = msg.twist.twist
+        values = (v.linear.x, v.linear.y, v.linear.z, v.angular.x, v.angular.y, v.angular.z)
+        return (all(math.isfinite(value) for value in values)
+                and math.hypot(*values[:3]) <= self.p['stopped_linear_tolerance']
+                and math.hypot(*values[3:]) <= self.p['stopped_angular_tolerance'])
+
     def begin_task(self):
         """Reset round-local state without forgetting duplicate request stamps."""
         self.task_id = str(uuid.uuid4())
@@ -145,6 +202,10 @@ class NavGraspTask(Node):
         self.trigger_count = 0
         self.grasp_result = None
         self.task_result = None
+        self.arm_phase = self.arm_paused_since = None
+        self.base_hold_pose = self.current_base_pose = None
+        self.base_resume_count = self.base_resume_stamp = 0
+        self.base_pause_reason = None
         if self.motion is not None:
             self.motion.reset()
         if self.fine is not None:
@@ -243,16 +304,27 @@ class NavGraspTask(Node):
 
     def on_controller(self, msg):
         self.controller_code, self.controller_received = msg.data, time.monotonic()
+        if (self.base_permission_pub is not None and self.state == 'GRASPING'
+                and self.controller_code == 'SCAN_UNAVAILABLE_OR_TIMEOUT'):
+            self.base_resume_count = 0
+            self.base_pause_reason = 'DWA scan unavailable'
+            self.publish_base_permission(False)
 
     def on_odom(self, msg):
         self.odom, self.odom_received = msg, time.monotonic()
+        if self.base_permission_pub is not None and self.state == 'GRASPING':
+            issue = self.odom_issue()
+            if issue:
+                self.base_resume_count = 0
+                self.base_pause_reason = issue
+                self.publish_base_permission(False)
 
     def fresh(self, stamp, limit):
         age = (self.get_clock().now().nanoseconds - stamp_ns(stamp)) / 1e9
         return (stamp.sec >= 0 and stamp.nanosec < 10**9 and stamp_ns(stamp) > 0 and
                 -self.p['future_tolerance_sec'] <= age <= limit)
 
-    def base_issue(self, require_heading=True, require_stopped=True, require_translation=True):
+    def odom_issue(self, require_stopped=True, require_translation=True):
         msg = self.odom
         if msg is None or time.monotonic() - self.odom_received > self.p['input_timeout_sec']:
             return 'ODOM_MISSING_OR_STALE'
@@ -269,6 +341,12 @@ class NavGraspTask(Node):
                 math.hypot(*(values[3:] if require_stopped else values[3:5])) >
                 self.p['stopped_angular_tolerance']):
             return 'BASE_MOVING'
+        return None
+
+    def base_issue(self, require_heading=True, require_stopped=True, require_translation=True):
+        issue = self.odom_issue(require_stopped, require_translation)
+        if issue:
+            return issue
         try:
             transform = self.buffer.lookup_transform(
                 self.p['planning_frame'], self.p['base_frame'], Time())
@@ -285,13 +363,68 @@ class NavGraspTask(Node):
                         f'limit={self.p["position_tolerance"]:.4f} m; '
                         f'current=({position.x:.4f}, {position.y:.4f}); '
                         f'target=({target.position.x:.4f}, {target.position.y:.4f})')
-            self.current_yaw_error = angle_error(yaw_of(target.orientation),
-                                                 yaw_of(transform.transform.rotation))
+            yaw = yaw_of(transform.transform.rotation)
+            self.current_base_pose = (position.x, position.y, yaw)
+            self.current_yaw_error = angle_error(yaw_of(target.orientation), yaw)
             if require_heading and abs(self.current_yaw_error) > self.p['heading_tolerance']:
                 return 'HEADING_NOT_REACHED'
         except (TransformException, ValueError) as error:
             return f'TF_INVALID: {error}'
         return None
+
+    def publish_base_permission(self, allowed):
+        self.base_permission_pub.publish(String(data=json.dumps(dict(
+            task_id=self.task_id, stamp_ns=self.get_clock().now().nanoseconds,
+            allowed=allowed))))
+
+    def on_arm_status(self, msg):
+        if self.state != 'GRASPING' or self.grasp_future is None:
+            return
+        try:
+            payload = json.loads(msg.data)
+            if (not isinstance(payload, dict) or not payload.get('busy')
+                    or not isinstance(payload.get('phase'), str)):
+                return
+            phase = payload['phase']
+        except (TypeError, ValueError):
+            return
+        wall = time.monotonic()
+        if phase == 'PAUSED':
+            if self.arm_paused_since is None:
+                self.arm_paused_since = wall
+        elif self.arm_paused_since is not None:
+            self.grasp_started += wall - self.arm_paused_since
+            self.arm_paused_since = None
+        self.arm_phase = phase
+
+    def update_arm_base_permission(self, controller_ready):
+        issue = self.base_issue()
+        if issue in ('ODOM_NONFINITE', 'TF_NONFINITE', 'HEADING_NOT_REACHED') or (
+                issue and issue.startswith('POSITION_NOT_REACHED')):
+            self.fail(f'BASE_CONDITION_LOST: {issue}')
+            return
+        if issue is None:
+            x, y, yaw = self.current_base_pose
+            hold_x, hold_y, hold_yaw = self.base_hold_pose
+            if (math.hypot(x - hold_x, y - hold_y) > self.p['resume_base_position_tolerance']
+                    or abs(angle_error(yaw, hold_yaw)) > self.p['resume_base_heading_tolerance']):
+                self.fail('BASE_POSE_CHANGED: the saved arm target must be checked again')
+                return
+        if not controller_ready and issue is None:
+            issue = 'Waiting for the DWA arrival status to recover'
+        if issue:
+            self.base_resume_count = 0
+        else:
+            stamp = stamp_ns(self.odom.header.stamp)
+            if stamp > self.base_resume_stamp:
+                self.base_resume_stamp = stamp
+                self.base_resume_count = min(self.base_resume_count + 1,
+                                             self.p['resume_base_samples'])
+            elif stamp < self.base_resume_stamp:
+                self.base_resume_count = 0
+        allowed = self.base_resume_count >= self.p['resume_base_samples']
+        self.base_pause_reason = (None if allowed else issue or 'Waiting for new stable odometry')
+        self.publish_base_permission(allowed)
 
     def fail(self, reason):
         if self.state == 'FAILED':
@@ -299,6 +432,8 @@ class NavGraspTask(Node):
         self.stop_since = None
         if self.motion is not None:
             self.motion.stop()
+        if self.base_permission_pub is not None and self.grasp_future is not None:
+            self.publish_base_permission(False)
         self.task_result = 'FAILED'
         self.set_state('FAILED', reason)
         if self.grasp_future is not None and not self.grasp_future.done():
@@ -320,6 +455,10 @@ class NavGraspTask(Node):
         except Exception as error:
             success, detail = False, str(error)
         self.grasp_future = None
+        if self.base_permission_pub is not None:
+            self.arm_phase = 'SUCCEEDED' if success and self.state == 'GRASPING' else 'FAILED'
+            self.arm_paused_since = None
+            self.base_pause_reason = None
         if self.state != 'GRASPING':
             self.grasp_result = 'IGNORED_SUCCESS' if success else 'FAILED'
         elif success:
@@ -354,6 +493,10 @@ class NavGraspTask(Node):
         if self.trigger_count:
             return
         # Commit before sending: errors must never cause an automatic retry.
+        if self.base_permission_pub is not None:
+            self.base_hold_pose = self.current_base_pose
+            self.base_resume_stamp = stamp_ns(self.odom.header.stamp)
+            self.publish_base_permission(False)
         self.trigger_count = 1
         self.grasp_started = wall
         self.set_state('GRASPING', f'Waiting for {self.p["operation_name"]} SUCCESS/FAILED')
@@ -388,22 +531,33 @@ class NavGraspTask(Node):
         if (self.motion is not None and self.motion.active and
                 self.state not in ('WAIT_GOAL', 'FAILED')):
             issue = self.motion.issue()
-            if issue or not self.controller_ready():
+            scan_interruption = (
+                self.base_permission_pub is not None and self.state == 'GRASPING'
+                and self.controller_code == 'SCAN_UNAVAILABLE_OR_TIMEOUT'
+                and self.controller_received >= self.goal_received
+                and wall - self.controller_received <= self.p['input_timeout_sec'])
+            if issue or (not self.controller_ready() and not scan_interruption):
                 self.fail(issue or 'DWA_ARRIVAL_STATUS_LOST')
         if self.state == 'GRASPING':
-            # Fine alignment follows the observed door normal, which can differ
-            # from the coarse map yaw. Keep monitoring base pose and stopped odom.
-            issue = self.base_issue(require_heading=self.fine is None)
-            if (not issue and self.fine is not None and
-                    abs(angle_error(self.current_yaw_error, self.fine.hold_yaw_error)) >
-                    self.p['heading_tolerance']):
-                issue = 'ALIGNED_HEADING_LOST'
-            if issue:
-                self.fail(f'BASE_CONDITION_LOST: {issue}')
-            elif wall - self.grasp_started > self.p['grasp_timeout_sec']:
+            if self.base_permission_pub is not None:
+                self.update_arm_base_permission(self.controller_ready())
+            else:
+                issue = self.base_issue(require_heading=self.fine is None)
+                if (not issue and self.fine is not None and
+                        abs(angle_error(self.current_yaw_error, self.fine.hold_yaw_error)) >
+                        self.p['heading_tolerance']):
+                    issue = 'ALIGNED_HEADING_LOST'
+                if issue:
+                    self.fail(f'BASE_CONDITION_LOST: {issue}')
+            elapsed = (self.arm_paused_since or wall) - self.grasp_started
+            if self.state == 'GRASPING' and elapsed > self.p['grasp_timeout_sec']:
                 self.fail('GRASP_TIMEOUT: awaiting terminal result; no automatic retry')
         self.collect_result()
         if self.state == 'FAILED' and self.grasp_future is None:
+            if self.task_cancel_requested:
+                if not self.cancelled_base_stopped():
+                    return
+                self.task_cancel_requested = False
             self.wait_for_goal(f'Previous task FAILED: {self.detail}; waiting for a new goal')
         if self.state not in ('WAIT_PLAN', 'WAIT_ARRIVAL', 'ALIGN_YAW', 'ALIGN_FINE', 'WAIT_STOPPED'):
             return

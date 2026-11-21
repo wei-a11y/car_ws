@@ -12,7 +12,7 @@ find_package(ament_cmake_python REQUIRED)
 ament_python_install_package(arm_control)
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/test_virtual_joint scripts/fixed_grasp_test scripts/fixed_grasp_server
-  scripts/open_door_test scripts/open_door_server
+  scripts/open_door_test scripts/open_door_server scripts/so101_open_door_server
   DESTINATION lib/${PROJECT_NAME})
 install(FILES README.md DESTINATION share/${PROJECT_NAME})
 
@@ -38,6 +38,16 @@ if(BUILD_TESTING)
       "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_open_door_server test/test_open_door_server.py TIMEOUT 90
+    ENV "PYTHONDONTWRITEBYTECODE=1" "ROS_LOCALHOST_ONLY=1"
+      "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
+    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
+  ament_add_pytest_test(test_so101_door test/test_so101_door.py TIMEOUT 180
+    ENV "PYTHONDONTWRITEBYTECODE=1" "ROS_LOCALHOST_ONLY=1"
+      "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
+    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
+  # Optional integration uses the separately built SO101 workspace; no new
+  # runtime dependency or second arm implementation is installed here.
+  ament_add_pytest_test(test_moveit_pipeline test/test_moveit_pipeline.py TIMEOUT 240
     ENV "PYTHONDONTWRITEBYTECODE=1" "ROS_LOCALHOST_ONLY=1"
       "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros_logs"
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
